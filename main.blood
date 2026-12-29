@@ -121,8 +121,22 @@ fn inspect(home: str, path: str) -> Plan needs { std.sys.Fs, std.sys.Process } {
     plan
 }
 
+fn render_plan(plan: Plan, json: bool) -> str {
+    if json { return std.json.encode(plan) }
+    let text = "Worktree: ${plan.worktree}\n"
+    if !plan.state.is_empty() { text.push("State: ${plan.state}\n") }
+    if !plan.resource_id.is_empty() { text.push("Resource ID: ${plan.resource_id}\n") }
+    for id in plan.recorded_containers { text.push("Recorded container: $id\n") }
+    for id in plan.compose_containers { text.push("Compose container: $id\n") }
+    for name in plan.compose_volumes { text.push("Compose volume: $name\n") }
+    for item in plan.review { text.push("Review: $item\n") }
+    for item in plan.blockers { text.push("Blocker: $item\n") }
+    text.push("Read-only inventory. Verify ownership and obtain approval before cleanup.")
+    text
+}
+
 fn usage() -> u8 needs { std.sys.Stdio } {
-    std.sys.Stdio.eprintln("Usage: mose (worktree|wt) create [root] [--json] | cleanup-plan <absolute-worktree-path>")
+    std.sys.Stdio.eprintln("Usage: mose (worktree|wt) create [root] [--json] | cleanup-plan <absolute-worktree-path> [--json]")
     2
 }
 
@@ -132,15 +146,15 @@ pub fn main() -> u8 fails { std.sys.IoError } {
         let n = args.len()
         if n < 2 || (args[0] != "worktree" && args[0] != "wt") { return usage() }
         let home = std.sys.Env.var("HOME") ?? ""
-        if args[1] == "cleanup-plan" && n == 3 {
-            let plan = inspect(home, args[2])
-            std.sys.Stdio.write_out("${std.json.encode(plan)}\n")?
-            return if plan.blockers.is_empty() { 0 } else { 1 }
-        }
-        if args[1] != "create" { return usage() }
         let json = args[n-1] == "--json"
         let count = if json { n-1 } else { n }
         if count > 3 || (count == 3 && args[2].starts_with("-")) { return usage() }
+        if args[1] == "cleanup-plan" && count == 3 {
+            let plan = inspect(home, args[2])
+            std.sys.Stdio.write_out("${render_plan(plan, json)}\n")?
+            return if plan.blockers.is_empty() { 0 } else { 1 }
+        }
+        if args[1] != "create" { return usage() }
         let root = if count == 3 { args[2].clone() } else { "." }
         let result = try { create(home, root)? } catch {
             Refused { reason } => { std.sys.Stdio.eprintln(reason); return 1 },

@@ -8,7 +8,16 @@ blood build -o mose
 ./mose worktree cleanup-plan "$HOME/.worktree/owner/repo/task"
 ```
 
-`wt` is an alias for `worktree` on every subcommand.
+`wt` is an alias for `worktree` on every subcommand. Commands default to text. Append `--json` for scripts and parsers.
+
+## Inspect the executable specification
+
+```sh
+blood map --kind test                 # behaviors by file
+blood test --list mose.prepare_state  # tests reaching a function
+blood show --sig mose.create          # services and possible failures
+blood show --callers mose.prepare_state  # direct callers
+```
 
 ## `wt create [repository-root] [--json]`
 
@@ -25,7 +34,7 @@ Pass an existing linked checkout root to resume without fetching, switching bran
 
 Default output includes usage guidance. `--json` returns `worktree`, `state`, `resource_id` and `reused`. Exit `0` for success, `1` for failure, `2` for usage errors.
 
-## `worktree cleanup-plan <absolute-worktree-path>`
+## `worktree cleanup-plan <absolute-worktree-path> [--json]`
 
 Read-only resource inventory. **Never treat a successful exit or an empty list as permission to delete.** Review the evidence and get approval separately.
 
@@ -34,4 +43,4 @@ Read-only resource inventory. **Never treat a successful exit or an empty list a
 - Reports `recorded_containers` separately from `compose_containers` (including stopped containers) and `compose_volumes` found by exact Compose project label in the current Docker context. Missing Docker results appear in `review`. Check the active context and shared use manually.
 - Flags nonempty or unavailable State `data/` and `vagrant/` directories. Does not enumerate live VMs, snapshots, non-Compose resources, Git changes or other State files. A missing manifest does not mean no resources exist.
 
-Output: one JSON object on stdout. Exit `0` means inspection completed (check `review`), `1` indicates blockers or execution failure, `2` indicates incorrect usage. `approval_required` is always true.
+Parsers previously relying on implicit JSON must now pass `--json` for the same single JSON object on stdout. Exit `0` means inspection completed (check `review`), `1` indicates blockers or execution failure, `2` indicates incorrect usage. `approval_required` is always true.

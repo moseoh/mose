@@ -1,5 +1,14 @@
 namespace mose
 
+test "cleanup output keeps review and blockers visible in text and preserves the JSON contract" {
+    let plan = Plan { worktree: "/tree", review: ["manifest-missing"], blockers: ["ownership-unverified"] }
+    let text = render_plan(plan, false)
+    assert text.contains("Review: manifest-missing")
+    assert text.contains("Blocker: ownership-unverified")
+    assert text.contains("approval")
+    assert render_plan(plan, true) == std.json.encode(plan)
+}
+
 test "only a managed worktree root can select State" {
     assert managed("/home/test", "/home/test/.worktree/org/repo/work-ABC")
     assert !managed("/home/test", "/home/test/.worktree/org/repo/work-ABC/src")
