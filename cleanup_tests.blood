@@ -39,7 +39,16 @@ test "소유권 기록과 Git 양방향 경로가 모두 일치해야 소유권�
 }
 
 layer Docker.Fixture: Docker {
-    fn list_project(kind: str, id: str) -> Vec<str> { ["$kind-$id"] }
+    fn lookup(kind: str, reference: str) -> Resource fails { Refused } {
+        let project = resource_id("/home/.worktree-state/org/repo/task", "task")
+        let name = if kind == "container" { "db" } else { reference.clone() }
+        let id = reference.clone()
+        Resource { kind: kind.clone(), name, id, created: "2026-01-01T00:00:00Z", engine: "test", project }
+    }
+    fn list_project(kind: str, id: str) -> Vec<str> {
+        if kind == "volume" { return ["data"] }
+        ["aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"]
+    }
 }
 
 test "작업 소유권을 확인하면 해당 프로젝트의 컨테이너와 볼륨을 구분해 보여 준다" {
@@ -55,21 +64,24 @@ test "작업 소유권을 확인하면 해당 프로젝트의 컨테이너와 �
         prepare_state(tree, state, dir)?
         let result = inspect("/home", tree)
         assert result.blockers.is_empty()
-        let id = resource_id(state, "task")
-        assert result.compose_containers == ["container-$id"]
-        assert result.compose_volumes == ["volume-$id"]
+        assert result.compose_containers == ["aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"]
+        assert result.compose_volumes == ["data"]
+        assert result.review.is_empty()
+        let plan = cleanup_plan("/home", tree)
+        assert plan.resources == result.resources
+        assert plan.review.contains("verify-exclusive-use") && plan.review.contains("preserve-volume-data")
+        assert !std.sys.Fs.exists("$state/resources.json")?
     }
 }
 
 fn sample() -> Plan { Plan { worktree: "/tree", state: "/state", resource_id: "wt-test" } }
 
-test "리소스 기록이 없거나 로컬 데이터가 남으면 검토 대상으로 표시한다" {
+test "수동 기록이 없어도 로컬 데이터가 남으면 검토 대상으로 표시한다" {
     provide { std.sys.MemFs } {
         std.sys.Fs.make_dir_all("/state/data")?
         std.sys.write_text("/state/data/keep", "important")?
         let plan = sample()
-        inventory(mut plan)
-        assert plan.review.contains("manifest-missing")
+        let _ = inventory(mut plan)
         assert plan.review.contains("data-not-empty")
         assert plan.approval_required
         assert std.sys.Fs.read_text("/state/data/keep")? == "important"
@@ -82,7 +94,7 @@ test "손상되거나 다른 작업이 소유한 기록에서는 정리 후보�
         for text in ["{", r#"{"resource_id":"other","container_id":"foreign"}"#] {
             std.sys.write_text("/state/resources.json", text)?
             let plan = sample()
-            inventory(mut plan)
+            let _ = inventory(mut plan)
             assert !plan.blockers.is_empty()
             assert plan.recorded_containers.is_empty()
         }
@@ -94,7 +106,7 @@ test "중첩 기록에서 컨테이너 식별자만 중복 없이 추출한다" 
         std.sys.Fs.make_dir_all("/state")?
         std.sys.write_text("/state/resources.json", r#"{"resource_id":"wt-test","db":[{"container_id":"abc"},{"container_id":"abc"}],"password":"private"}"#)?
         let plan = sample()
-        inventory(mut plan)
+        let _ = inventory(mut plan)
         assert plan.recorded_containers.len() == 1
         assert plan.recorded_containers[0] == "abc"
         assert !std.json.encode(plan).contains("private")

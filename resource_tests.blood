@@ -1,0 +1,73 @@
+namespace mose
+
+test "Docker 조회는 환경 변수를 요청하지 않고 볼륨의 생성 시각과 프로젝트를 확인한다" {
+    for kind in ["container", "volume"] {
+        let format = inspect_format(kind)
+        assert format.contains("com.docker.compose.project") && !format.contains(".Env")
+    }
+    let text = r#"{"kind":"volume","name":"data","id":"data","created":"2026-01-01T00:00:00Z","project":"task"}"#
+    let item = parse_inspection(text, "local", "volume")?
+    assert item.project == "task" && item.engine == "local" && item.created == "2026-01-01T00:00:00Z"
+}
+
+layer Docker.Untrusted: Docker {
+    fn list_project(kind: str, id: str) -> Vec<str> {
+        if kind == "volume" { return ["shared", "foreign", "replaced", "missing", "valid"] }
+        []
+    }
+    fn lookup(kind: str, reference: str) -> Resource fails { Refused } {
+        if reference == "missing" { fail Refused { reason: "gone" } }
+        let project = if reference == "shared" { "" } else if reference == "foreign" { "another" } else { "wt-test" }
+        let name = if reference == "replaced" { "other" } else { reference.clone() }
+        Resource { kind: kind.clone(), id: name.clone(), name, project, created: "today", engine: "test" }
+    }
+}
+
+test "목록에 있더라도 실물 조회에서 라벨이나 식별자가 다르거나 사라진 볼륨은 제외한다" {
+    provide { Docker.Untrusted } {
+        let plan = sample()
+        discover(mut plan)
+        assert plan.compose_volumes == ["valid"]
+        assert plan.blockers.len() == 4
+    }
+}
+
+layer Docker.Offline: Docker {
+    fn list_project(kind: str, id: str) -> Vec<str> fails { std.sys.IoError } {
+        fail std.sys.IoError { path: "docker", kind: .NotFound }
+    }
+    fn lookup(kind: str, reference: str) -> Resource fails { Refused } { fail Refused { reason: "offline" } }
+}
+
+test "Docker 조회 실패를 정리 대상이 없는 상태로 보고하지 않는다" {
+    provide { Docker.Offline } {
+        let plan = sample()
+        discover(mut plan)
+        assert plan.blockers.contains("containers-unavailable")
+        assert plan.blockers.contains("volumes-unavailable")
+    }
+}
+
+test "남아 있는 기록과 현재 볼륨의 생성 시각이나 엔진이 다르면 정리를 차단한다" {
+    provide { Docker.Fixture } {
+        let plan = sample()
+        plan.resource_id = resource_id("/home/.worktree-state/org/repo/task", "task")
+        discover(mut plan)
+        let previous = Docker.lookup("volume", "data")?
+        previous.created = "yesterday"
+        compare_records(mut plan, [previous.clone()])
+        assert !plan.blockers.is_empty()
+        plan.blockers.clear()
+        previous.created = "2026-01-01T00:00:00Z"
+        previous.engine = "other"
+        compare_records(mut plan, [previous.clone()])
+        assert !plan.blockers.is_empty()
+    }
+}
+
+test "기록에만 남은 컨테이너는 현재 작업의 리소스로 간주하지 않는다" {
+    let plan = sample()
+    plan.recorded_containers.push("old")
+    compare_records(mut plan, [])
+    assert !plan.blockers.is_empty() && plan.compose_containers.is_empty()
+}

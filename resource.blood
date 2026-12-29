@@ -1,0 +1,85 @@
+namespace mose
+
+@derive(std.Json, Eq)
+struct Resource { kind: str, name: str, id: str, created: str, engine: str, project: str }
+
+// Request just the identity and Compose label, never the container environment.
+fn inspect_format(kind: str) -> str {
+    if kind == "container" {
+        r#"{"kind":"container","name":{{json .Name}},"id":{{json .Id}},"created":{{json .Created}},"project":{{if .Config.Labels}}{{json (index .Config.Labels "com.docker.compose.project")}}{{else}}""{{end}}}"#
+    } else {
+        r#"{"kind":"volume","name":{{json .Name}},"id":{{json .Name}},"created":{{json .CreatedAt}},"project":{{if .Labels}}{{json (index .Labels "com.docker.compose.project")}}{{else}}""{{end}}}"#
+    }
+}
+
+fn parse_inspection(text: str, engine: str, kind: str) -> Resource fails { Refused } {
+    let obj = std.json.Value.parse(text) ?? fail Refused { reason: "invalid-docker-response" }
+    let name = field(obj, "name")
+    if kind == "container" && name.starts_with("/") { name = name[1..name.len()].clone() }
+    let item = Resource { kind: field(obj, "kind"), name, id: field(obj, "id"), created: field(obj, "created"), engine: engine.clone(), project: field(obj, "project") }
+    if item.kind != kind || !valid_identity(item) { fail Refused { reason: "incomplete-docker-identity" } }
+    item
+}
+
+fn valid_identity(item: Resource) -> bool {
+    if item.name.is_empty() || item.created.is_empty() || item.engine.is_empty() { return false }
+    if item.kind == "volume" { return item.id == item.name }
+    if item.kind != "container" || item.id.len() != 64 { return false }
+    for i in 0..item.id.len() {
+        let b = item.id.byte(i)
+        if !(b >= 48 && b <= 57) && !(b >= 97 && b <= 102) { return false }
+    }
+    true
+}
+
+// Historical records are optional evidence, never a source of live candidates.
+fn records(doc: std.json.Value, project: str) -> Vec<Resource> fails { Refused } {
+    let raw = doc.get("mose_docker_v1") ?? return []
+    let rows = std.json.decode<Vec<Resource>>(raw.encode()) ?? fail Refused { reason: "invalid-docker-records" }
+    for row in rows {
+        if !valid_identity(row) || row.project != project { fail Refused { reason: "invalid-docker-records" } }
+    }
+    rows
+}
+
+fn discover(mut plan: Plan) needs { Docker } {
+    for kind in ["container", "volume"] {
+        let refs = Docker.list_project(kind, plan.resource_id) ?? {
+            plan.blockers.push("${kind}s-unavailable")
+            continue
+        }
+        for reference in refs {
+            let item = Docker.lookup(kind, reference) ?? {
+                plan.blockers.push("inspect-failed:$kind:$reference")
+                continue
+            }
+            if item.project != plan.resource_id || item.kind != kind || item.id != reference || !valid_identity(item) {
+                plan.blockers.push("identity-mismatch:$kind:$reference")
+                continue
+            }
+            if !plan.resources.is_empty() && plan.resources[0].engine != item.engine {
+                plan.blockers.push("docker-engine-changed")
+                continue
+            }
+            if kind == "container" { plan.compose_containers.push(item.id.clone()) }
+            else { plan.compose_volumes.push(item.name.clone()) }
+            plan.resources.push(item)
+        }
+    }
+}
+
+fn compare_records(mut plan: Plan, previous: Vec<Resource>) {
+    for id in plan.recorded_containers {
+        if !plan.compose_containers.contains(id) { plan.blockers.push("recorded-container-unverified:$id") }
+    }
+    for row in previous {
+        if !plan.resources.contains(row) { plan.blockers.push("recorded-identity-changed:${row.kind}:${row.id}") }
+    }
+}
+
+fn cleanup_plan(home: str, tree: str) -> Plan needs { std.sys.Fs, Docker } {
+    let plan = inspect(home, tree)
+    if !plan.resources.is_empty() { plan.review.push("verify-exclusive-use") }
+    if !plan.compose_volumes.is_empty() { plan.review.push("preserve-volume-data") }
+    plan
+}

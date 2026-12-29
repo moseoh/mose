@@ -6,7 +6,7 @@ fn isolated(home: str, program: str, args: Vec<str>) -> std.sys.Output
     needs { std.sys.Process } fails { std.sys.IoError } {
     let cmd = std.sys.command(program)
     cmd.cwd = home.clone()
-    cmd.env = .Some(["HOME=$home", "PATH=/usr/bin:/bin", "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL=/dev/null"])
+    cmd.env = .Some(["HOME=$home", "PATH=$home/bin:/usr/bin:/bin", "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL=/dev/null"])
     cmd.args = args.clone()
     std.sys.Process.run_status(cmd)?
 }
@@ -14,9 +14,25 @@ fn isolated(home: str, program: str, args: Vec<str>) -> std.sys.Output
 @derive(std.Json)
 struct Created { worktree: str, resource_id: str, reused: bool }
 @derive(std.Json)
-struct Inventory { resource_id: str, approval_required: bool, blockers: Vec<str> }
+struct Inventory { resource_id: str, approval_required: bool, blockers: Vec<str>, compose_volumes: Vec<str>, review: Vec<str> }
 
-test "두 명령은 별칭과 원래 이름 모두 텍스트와 파싱 가능한 JSON을 반환한다" {
+fn docker_fixture(home: str, project: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("$home/bin")?
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str("$home/bin/docker"), .CreateNew, 448u32)?
+    defer std.sys.Fs.close(move fd)?
+    let script = r#"#!/bin/sh
+case "$1 $2" in
+  'info --format') echo test-engine ;;
+  'volume inspect') echo '{"kind":"volume","name":"data","id":"data","created":"2026-01-01T00:00:00Z","project":"PROJECT"}' ;;
+  'volume ls') test "$5" = 'label=com.docker.compose.project=PROJECT' || exit 2; echo data ;;
+  'container ls') test "$5" = 'label=com.docker.compose.project=PROJECT' && test "$6" = --all && test "$7" = --no-trunc ;;
+  *) exit 1 ;;
+esac
+"#
+    std.sys.Fs.write_all(fd, script.replace("PROJECT", project))?
+}
+
+test "두 별칭에서 수동 등록 없이 작업 트리와 Compose 리소스를 텍스트와 JSON으로 조회한다" {
     provide { std.sys.Host } {
         let tmp = std.r#test.TempDir.new()?
         defer std.r#test.TempDir.close(move tmp)?
@@ -34,8 +50,11 @@ test "두 명령은 별칭과 원래 이름 모두 텍스트와 파싱 가능한
         assert first.status == .Code(0)
         let created = std.json.decode<Created>(first.stdout)?
         assert !created.reused && !created.resource_id.is_empty()
+        docker_fixture(home, created.resource_id)?
+        let removed = isolated(home, exe, ["resource", "register", created.worktree.clone(), "volume", "data"])?
+        assert removed.status == .Code(2)
         for alias in ["wt", "worktree"] {
-            for action in ["create", "cleanup-plan"] {
+            for action in ["create", "inspect", "cleanup-plan"] {
                 let text = isolated(home, exe, [alias.clone(), action.clone(), created.worktree.clone()])?
                 assert text.status == .Code(0) && text.stdout.starts_with("Worktree: ")
                 let json = isolated(home, exe, [alias.clone(), action.clone(), created.worktree.clone(), "--json"])?
@@ -45,6 +64,9 @@ test "두 명령은 별칭과 원래 이름 모두 텍스트와 파싱 가능한
                     assert resumed.reused && resumed.resource_id == created.resource_id
                 } else {
                     let plan = std.json.decode<Inventory>(json.stdout)?
+                    assert plan.compose_volumes == ["data"]
+                    assert text.stdout.contains("Compose volume: data")
+                    assert plan.review.contains("preserve-volume-data") == (action == "cleanup-plan")
                     assert plan.resource_id == created.resource_id && plan.approval_required && plan.blockers.is_empty()
                 }
             }
