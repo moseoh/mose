@@ -1,0 +1,200 @@
+namespace mose
+
+struct Refused { reason: str }
+
+@derive(std.Json)
+struct Created { worktree: str, state: str, resource_id: str, reused: bool }
+
+@derive(std.Json)
+struct Owner { worktree: str, gitDir: str }
+
+fn git(root: str, args: Vec<str>) -> str needs { std.sys.Process } fails { Refused } {
+    let cmd = std.sys.command("env")
+    cmd.args = ["GIT_TERMINAL_PROMPT=0", "git", "-C", root.clone()]
+    for arg in args { cmd.args.push(arg.clone()) }
+    let out = try { std.sys.Process.run(cmd)? } catch {
+        std.sys.Nonzero { output } => fail Refused { reason: "git ${args[0]} failed: ${output.stderr.trim()}" },
+        _ => fail Refused { reason: "Cannot run git ${args[0]}" },
+    }
+    out.stdout.trim()
+}
+
+fn safe_name(raw: str) -> str fails { Refused } {
+    let out = ""
+    let replacing = false
+    for i in 0..raw.len() {
+        let b = raw.byte(i)
+        if std.text.is_ascii_alnum(b) || b == 45 || b == 46 || b == 95 {
+            if b != 46 || !out.is_empty() { out.push(raw[i..i+1]) }
+            replacing = false
+        } else if !replacing { out.push("-"); replacing = true }
+    }
+    if out.is_empty() { fail Refused { reason: "Cannot determine repository name" } }
+    out
+}
+
+fn repo_key(root: str, remote: str) -> str fails { Refused } {
+    let path = root.clone()
+    if !remote.is_empty() {
+        path = remote.clone()
+        if !remote.contains("://") {
+            let colon = remote.find(":") ?? remote.len()
+            if colon < (remote.find("/") ?? remote.len()) { path = remote[colon+1..remote.len()].clone() }
+            else if !remote.starts_with("/") { path = std.path.normalize(std.path.join(root, remote)) }
+        }
+    }
+    let parent = std.path.parent(path) ?? ""
+    let owner = safe_name(std.path.file_name(parent) ?? "")?
+    let name = std.path.file_name(path) ?? ""
+    if !remote.is_empty() && name.ends_with(".git") { name = name[0..name.len()-4].clone() }
+    "$owner/${safe_name(name)?}"
+}
+
+fn origin(root: str) -> str needs { std.sys.Process } fails { Refused } {
+    if git(root, ["remote"])?.lines().contains("origin") { return git(root, ["remote", "get-url", "origin"])? }
+    ""
+}
+
+fn sync_base(root: str, remote: bool) needs { std.sys.Process } fails { Refused } {
+    if remote { let _ = git(root, ["fetch", "origin"])? }
+    let current = git(root, ["symbolic-ref", "--short", "HEAD"])?
+    let base = git(root, ["config", "--default", "", "--get", "worktree.baseBranch"])?
+    if base.is_empty() {
+        if remote {
+            let _ = git(root, ["remote", "set-head", "origin", "--auto"])?
+            let head = git(root, ["symbolic-ref", "refs/remotes/origin/HEAD"])?
+            let prefix = "refs/remotes/origin/"
+            if !head.starts_with(prefix) { fail Refused { reason: "Invalid origin HEAD" } }
+            base = head[prefix.len()..head.len()].clone()
+        } else { base = current.clone() }
+    }
+    let _ = git(root, ["check-ref-format", "--branch", base.clone()])?
+    let local = "refs/heads/$base"
+    let upstream = "refs/remotes/origin/$base"
+    let source = if remote { upstream.clone() } else { local.clone() }
+    let commit = git(root, ["rev-parse", "--verify", "$source^{commit}"])?
+    let exists = git(root, ["for-each-ref", "--format=%(refname)", local.clone()])?.lines().contains(local)
+    if remote && exists && git(root, ["rev-list", "--count", "$upstream..$local"])? != "0" {
+        fail Refused { reason: "Base branch $base has local-only commits" }
+    }
+    if current != base {
+        if exists { let _ = git(root, ["checkout", "--no-overwrite-ignore", base.clone()])? }
+        else { let _ = git(root, ["checkout", "--no-overwrite-ignore", "-b", base.clone(), "--track", "origin/$base"])? }
+    }
+    if remote { let _ = git(root, ["merge", "--ff-only", commit.clone()])? }
+    if git(root, ["rev-parse", "HEAD"])? != commit { fail Refused { reason: "Base differs from selected commit" } }
+}
+
+fn short_hash(text: str) -> str {
+    let hash = std.enc.hex_str(std.crypto.sha256(text))
+    hash[0..8].clone()
+}
+
+fn branch_name() -> str needs { std.sys.Clock, std.sys.Random } fails { Refused } {
+    let nonce = std.sys.Random.bytes(4) ?? fail Refused { reason: "Cannot generate branch ID" }
+    let utc = std.time.format_rfc3339(std.sys.Clock.wall())
+    let stamp = utc.replace("-", "").replace(":", "").replace(".", "").replace("Z", "000")
+    "work/${stamp[0..18]}Z-${std.enc.hex_str(nonce)}"
+}
+
+// Walk one component at a time: never create through a symlinked State parent.
+fn ensure_dir(path: str) needs { std.sys.Fs } fails { Refused, std.sys.IoError } {
+    if !std.sys.Fs.exists(path)? { std.sys.Fs.create_dir_mode(path, 448u32)? }
+    if !directory(path) { fail Refused { reason: "Expected a real directory: $path" } }
+}
+
+fn parent_dir(home: str, kind: str, key: str) -> str needs { std.sys.Fs } fails { Refused, std.sys.IoError } {
+    let path = "$home/.$kind"
+    ensure_dir(path)?
+    for component in key.split("/") {
+        path.push("/$component")
+        ensure_dir(path)?
+    }
+    path
+}
+
+fn prepare_state(tree: str, state: str, dir: str) needs { std.sys.Fs } fails { Refused, std.sys.IoError } {
+    ensure_dir(state)?
+    let marker = "$state/.worktree.json"
+    if std.sys.Fs.exists(marker)? {
+        let obj = std.json.decode_value_bytes(read(marker), 8) ?? fail Refused { reason: "Invalid State owner" }
+        if field(obj, "worktree") != tree || field(obj, "gitDir") != dir {
+            fail Refused { reason: "State belongs to another worktree: $state" }
+        }
+    } else {
+        let fd = std.sys.Fs.open(marker, .CreateNew)?
+        defer std.sys.Fs.close(move fd)?
+        let owner = Owner { worktree: tree.clone(), gitDir: dir.clone() }
+        std.sys.Fs.write_all(fd, "${std.json.encode(owner)}\n")?
+    }
+    ensure_dir("$state/data")?
+    ensure_dir("$state/vagrant")?
+}
+
+fn install(tree: str) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    for file in ["bun.lock", "bun.lockb", "pnpm-lock.yaml", "package-lock.json"] {
+        if !(std.sys.Fs.exists("$tree/$file") ?? false) { continue }
+        let program = if file == "package-lock.json" { "npm" } else if file == "pnpm-lock.yaml" { "pnpm" } else { "bun" }
+        let cmd = std.sys.command(program)
+        cmd.cwd = tree.clone()
+        cmd.stdout = .Null
+        cmd.args = if program == "npm" { ["ci"] } else { ["install", "--frozen-lockfile"] }
+        let _ = std.sys.Process.run(cmd) ?? {
+            std.sys.Stdio.eprintln("Dependency install failed ($program ${std.text.join(cmd.args, " ")}); retry in $tree")
+            return
+        }
+        return
+    }
+}
+
+fn create(home: str, start: str) -> Created
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Stdio }
+    fails { Refused, std.sys.IoError } {
+    if !home.starts_with("/") { fail Refused { reason: "An absolute HOME is required" } }
+    let root = std.sys.Fs.resolve(start)?
+    if root != git(root, ["rev-parse", "--show-toplevel"])? { fail Refused { reason: "Pass the repository root" } }
+    let dir = git(root, ["rev-parse", "--absolute-git-dir"])?
+    let common = git(root, ["rev-parse", "--path-format=absolute", "--git-common-dir"])?
+    let reused = dir != common
+    if !reused && !git(root, ["rev-parse", "--show-superproject-working-tree"])?.is_empty() {
+        fail Refused { reason: "Prepare the parent repository before working on a submodule" }
+    }
+    let lock = "$common/worktree-task.lock"
+    std.sys.Fs.create_dir(lock) ?? fail Refused { reason: "Another preparation or inaccessible lock: $lock" }
+    defer std.sys.Fs.remove_os(std.path.OsPath.from_str(lock))?
+    let tree = root.clone()
+    let key = ""
+    let name = ""
+    if reused && managed(home, tree) {
+        let parts = tree.split("/")
+        let n = parts.len()
+        key = "${parts[n-3]}/${parts[n-2]}"
+        name = parts[n-1].clone()
+    } else {
+        let remote = origin(root)?
+        let main = std.path.parent(common) ?? fail Refused { reason: "Invalid Git directory" }
+        key = repo_key(main, remote)?
+        if reused {
+            name = "${safe_name(std.path.file_name(tree) ?? "")?}-${short_hash(tree)}"
+        } else {
+            if !git(root, ["status", "--porcelain", "--untracked-files=all"])?.is_empty() {
+                fail Refused { reason: "The main checkout has uncommitted files" }
+            }
+            sync_base(root, !remote.is_empty())?
+            let branch = branch_name()?
+            name = "${safe_name(branch)?}-${short_hash("$common\0$branch")}"
+            tree = "${parent_dir(home, "worktree", key)?}/$name"
+            let state_parent = parent_dir(home, "worktree-state", key)?
+            if std.sys.Fs.exists(tree)? || std.sys.Fs.exists("$state_parent/$name")? {
+                fail Refused { reason: "Destination already exists: $tree" }
+            }
+            let _ = git(root, ["worktree", "add", "-b", branch.clone(), tree.clone(), "HEAD"])?
+        }
+    }
+    let state = "${parent_dir(home, "worktree-state", key)?}/$name"
+    errdefer { std.sys.Stdio.eprintln("State setup failed; retry with: mose wt create <worktree> ($tree)") }
+    let git_dir = git(tree, ["rev-parse", "--absolute-git-dir"])?
+    prepare_state(tree, state, git_dir)?
+    if !reused { install(tree) }
+    Created { worktree: tree.clone(), state: state.clone(), resource_id: resource_id(state, name), reused }
+}
