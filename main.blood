@@ -1,13 +1,136 @@
 namespace mose
 
-pub fn greet() -> str {
-    "hello from mose\n"
+@derive(std.Json)
+struct Plan {
+    worktree: str,
+    state: str = "",
+    resource_id: str = "",
+    recorded_containers: Vec<str> = [],
+    compose_containers: Vec<str> = [],
+    compose_volumes: Vec<str> = [],
+    review: Vec<str> = [],
+    blockers: Vec<str> = [],
+    approval_required: bool = true,
 }
 
-pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
-    std.sys.Stdio.write_out(greet())?
+fn managed(home: str, path: str) -> bool {
+    let prefix = "$home/.worktree/"
+    if !home.starts_with("/") || !path.starts_with(prefix) { return false }
+    let parts = path[prefix.len()..path.len()].clone().split("/")
+    for part in parts {
+        if part == "" || part == "." || part == ".." { return false }
+        for i in 0..part.len() {
+            let b = part.byte(i)
+            if !((b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) ||
+                b == 45 || b == 46 || b == 95) { return false }
+        }
+    }
+    parts.len() == 3
 }
 
-test "greets" {
-    assert greet() == "hello from mose\n"
+fn resource_id(state: str, name: str) -> str {
+    let hash = std.enc.hex_str(std.crypto.sha256(state))
+    let text = std.text.ascii_lower_str("wt-$name-${hash[0..8]}")
+    text.replace("_", "-").replace(".", "-")
+}
+
+fn read(path: str) -> str needs { std.sys.Fs } {
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow(path, 4194304) ?? return ""
+    bytes.to_str() ?? ""
+}
+
+fn field(obj: std.json.Value, key: str) -> str {
+    let value = obj.get(key) ?? return ""
+    value.as_str() ?? ""
+}
+
+fn directory(path: str) -> bool needs { std.sys.Fs } {
+    let meta = std.sys.Fs.lstat(path) ?? return false
+    meta.kind == .Dir
+}
+
+fn owns(path: str, state: str) -> bool needs { std.sys.Fs } {
+    let marker = std.json.decode_value_bytes(read("$state/.worktree.json"), 8) ?? return false
+    let dir = field(marker, "gitDir")
+    dir.starts_with("/") && field(marker, "worktree") == path &&
+        read("$path/.git").trim() == "gitdir: $dir" && read("$dir/gitdir").trim() == "$path/.git"
+}
+
+// Older manifests nest container_id under per-engine or per-version objects.
+// Only return IDs, never the manifest (which can contain secrets).
+fn collect_ids(value: std.json.Value, mut ids: Vec<str>) {
+    match value {
+        .Object { keys, values } => {
+            for i in 0..keys.len() {
+                if keys[i] == "container_id" {
+                    let id = values[i].as_str() ?? ""
+                    if !id.is_empty() && !ids.contains(id) { ids.push(id) }
+                } else { collect_ids(values[i], mut ids) }
+            }
+        },
+        .List { items } => { for i in 0..items.len() { collect_ids(items[i], mut ids) } },
+        _ => {},
+    }
+}
+
+fn inventory(mut plan: Plan) needs { std.sys.Fs } {
+    let state = plan.state.clone()
+    for name in ["data", "vagrant"] {
+        if !directory("$state/$name") { plan.review.push("$name-unavailable"); continue }
+        let entries = std.sys.Fs.list("$state/$name") ?? { plan.review.push("$name-unreadable"); continue }
+        if !entries.is_empty() { plan.review.push("$name-not-empty") }
+    }
+    let path = "$state/resources.json"
+    if !(std.sys.Fs.exists(path) ?? true) { plan.review.push("manifest-missing"); return }
+    let manifest = std.json.decode_value_bytes(read(path), 64) ?? { plan.blockers.push("manifest-invalid"); return }
+    if field(manifest, "resource_id") != plan.resource_id { plan.blockers.push("manifest-owner-unverified"); return }
+    collect_ids(manifest, mut plan.recorded_containers)
+    plan.review.push("verify-manifest-resources")
+}
+
+fn compose(kind: str, id: str) -> Vec<str> needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let cmd = std.sys.command("docker")
+    cmd.args = [kind.clone(), "ls", "--quiet", "--filter", "label=com.docker.compose.project=$id"]
+    if kind == "container" { cmd.args.push("--all"); cmd.args.push("--no-trunc") }
+    cmd.timeout_ns = 5000000000
+    let output = std.sys.Process.run(cmd)?
+    let result: Vec<str> = []
+    for line in output.stdout.lines() { if !line.is_empty() { result.push(line.clone()) } }
+    result
+}
+
+fn inspect(home: str, path: str) -> Plan needs { std.sys.Fs, std.sys.Process } {
+    let plan = Plan { worktree: path.clone() }
+    if !managed(home, path) { plan.blockers.push("unmanaged-path"); return plan }
+    let parts = path.split("/")
+    let n = parts.len()
+    plan.state = "$home/.worktree-state/${parts[n-3]}/${parts[n-2]}/${parts[n-1]}"
+    for root in ["$home/.worktree", "$home/.worktree-state"] {
+        let org = "$root/${parts[n-3]}"
+        let repo = "$org/${parts[n-2]}"
+        if !directory(root) || !directory(org) || !directory(repo) || !directory("$repo/${parts[n-1]}") {
+            plan.blockers.push("managed-directory-unavailable")
+            return plan
+        }
+    }
+    if !owns(path, plan.state) { plan.blockers.push("ownership-unverified"); return plan }
+    plan.resource_id = resource_id(plan.state, parts[n-1])
+    inventory(mut plan)
+    plan.compose_containers = compose("container", plan.resource_id) ?? { plan.review.push("containers-unavailable"); [] }
+    plan.compose_volumes = compose("volume", plan.resource_id) ?? { plan.review.push("volumes-unavailable"); [] }
+    plan
+}
+
+pub fn main() needs { std.os.Libc } fails { std.sys.IoError } {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        if args.len() != 3 || (args[0] != "worktree" && args[0] != "wt") || args[1] != "cleanup-plan" {
+            std.sys.Stdio.eprintln("usage: mose (worktree|wt) cleanup-plan <absolute-worktree-path>")
+            std.os.exit(2)
+            return
+        }
+        let plan = inspect(std.sys.Env.var("HOME") ?? "", args[2])
+        std.sys.Stdio.write_out("${std.json.encode(plan)}\n")?
+        if !plan.blockers.is_empty() { std.os.exit(1) }
+    }
 }
