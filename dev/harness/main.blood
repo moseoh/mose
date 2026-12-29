@@ -54,7 +54,7 @@ fn check_effects(item: Symbol, mut errors: Vec<str>) {
 }
 
 fn check_reach(item: Symbol, choices: Vec<Choice>, mut errors: Vec<str>) {
-    let direct = item.name == "mose.create" || item.name == "mose.inspect"
+    let direct = item.name == "mose.create" || item.name == "mose.inspect" || item.name == "mose.register"
     for choice in choices { if !direct || choice.depth == 1 { return } }
     let how = if direct { "이 함수를 직접 호출하는" } else { "이 함수에 도달하는" }
     errors.push("SPEC001 ${item.file}: ${item.name} — $how 테스트를 추가하세요. blood test --list ${item.name}")

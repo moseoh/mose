@@ -39,6 +39,16 @@ test "소유권 기록과 Git 양방향 경로가 모두 일치해야 소유권�
 }
 
 layer Docker.Fixture: Docker {
+    fn lookup(kind: str, reference: str) -> Resource fails { Refused } {
+        let project = resource_id("/home/.worktree-state/org/repo/task", "task")
+        if reference == "shared" { project = "" }
+        if reference == "foreign" { project = "other" }
+        let name = if kind == "container" { "db" } else { reference.clone() }
+        let id = if kind == "volume" { name.clone() } else if reference == "replacement" {
+            "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+        } else { "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" }
+        Resource { kind: kind.clone(), name, id, created: "2026-01-01T00:00:00Z", engine: "test", project }
+    }
     fn list_project(kind: str, id: str) -> Vec<str> { ["$kind-$id"] }
 }
 
