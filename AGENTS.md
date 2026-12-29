@@ -1,3 +1,22 @@
-This is a Blood package (`package.blood` + `.blood` files).
-Run `blood guide` for syntax/laws, `blood guide std` for typed stdlib signatures, and `blood guide list` for all topics.
-Run `blood check` and `blood test` after edits (both auto-sync disk).
+# mose 개발 지침
+
+사람과 에이전트가 반복해서 수행하는 실제 작업을 명령으로 만든다. 프로젝트 루트는 제품, `dev/harness/`는 개발 전용 Blood 패키지다. 두 패키지의 `package.blood`에 같은 도구 버전을 고정한다.
+
+## 작업 순서
+
+1. `make spec`으로 현재 동작을 읽는다. 변경할 함수의 `blood show --sig <함수>`, `blood show --callers <함수>`, `blood test --list <함수>`로 의존성과 관련 명세를 확인한다. 함수명은 `mose.create`처럼 전체 이름을 쓴다.
+2. 새 동작이나 회귀를 재현하는 한글 명세를 먼저 작성하고 의도한 이유로 실패하는지 본다. `blood test -k <문구>`로 반복 검증한다. 문법·서비스·시그니처는 `blood guide`, `blood guide effects`, `blood guide std`에서 확인한다.
+3. 구현 후 `make verify`를 실행한다. PR에는 바뀐 동작, 검증 결과와 미검증 범위를 기록한다. 반복되는 리뷰 지적은 위반 예시와 수정 안내가 있는 검증 규칙으로 만든다.
+
+## 테스트가 명세다
+
+- `*_tests.blood`의 `test "조건이면 관찰할 수 있는 결과가 나타난다"`가 사용자와 에이전트가 읽는 명세다. 예: `기본 저장소에 미커밋 파일이 있으면 생성을 거부하고 잠금을 해제한다`.
+- 한 테스트에서 한 가지 동작을 설명한다. 반환값·실패 종류·상태 보존처럼 외부에서 확인할 수 있는 결과를 단언한다. 호출 관계만으로 분기 검증 여부를 알 수 없으므로 실패와 복구 경로를 별도로 검토한다.
+- 업무 진입 함수는 직접 호출해 검증한다. 보조 함수는 상위 동작을 통한 검증도 허용한다. 파일은 `MemFs`, 외부 시스템은 대체 레이어, 실제 Git과 CLI는 격리한 임시 디렉터리를 사용한다.
+
+## 책임과 안전성
+
+- `needs`는 필요한 서비스만 선언한다. Git·Docker·의존성 설치는 각각 `Git`, `Docker`, `DependencyInstaller`로 표현하고 실행 방식은 레이어에 둔다. 표준 시계·난수·파일 서비스는 그대로 활용한다.
+- 업무 함수는 결과나 구별 가능한 실패를 반환하고 CLI가 텍스트·JSON·종료 코드로 변환한다. 새 명령은 기본 텍스트와 마지막 인자 `--json`을 모두 지원한다. 진단은 stderr로 보낸다.
+- 새 명령을 추가할 때 `dev/harness/main.blood`의 직접 검증 대상과 `dev/harness/cli_tests.blood`의 실행 사례도 갱신한다. 기계 검증 범위와 예외는 [검증 계약](dev/harness/README.md)을 따른다.
+- 리소스 소유권이 불명확하면 작업을 보류한다. 정리는 계획과 승인을 분리하며, 실패 시 재시도에 필요한 State를 보존한다. 비밀값은 결과와 진단에서 제외한다.

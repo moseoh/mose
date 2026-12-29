@@ -1,6 +1,6 @@
 namespace mose
 
-test "origin URL and local path select the same repository key" {
+test "원격 URL과 로컬 경로가 같은 저장소를 가리키면 식별자가 일치한다" {
     for url in ["git@example.org:team/project.git", "https://example.org/team/project.git", "/srv/team/project.git", "file:///srv/team/project.git"] {
         assert repo_key("/checkout", url)? == "team/project"
     }
@@ -8,7 +8,7 @@ test "origin URL and local path select the same repository key" {
     assert repo_key("/work/clone", "../team/project.git")? == "team/project"
 }
 
-test "State reentry preserves data and rejects a different Git owner" {
+test "기존 상태는 같은 작업만 재사용할 수 있고 기록을 보존한다" {
     provide { std.sys.MemFs } {
         prepare_state("/tree", "/state", "/repo/.git/worktrees/task")?
         std.sys.write_text("/state/task.md", "keep")?
@@ -23,8 +23,8 @@ test "State reentry preserves data and rejects a different Git owner" {
     }
 }
 
-test "create and resume a real linked checkout without changing dirty files" {
-    provide { std.sys.Host } {
+test "작업 트리 재진입 시 기존 리소스 식별자와 미커밋 파일을 보존한다" {
+    provide { std.sys.Host, Git.Cli, DependencyInstaller.Local } {
         let tmp = std.r#test.TempDir.new()?
         defer std.r#test.TempDir.close(move tmp)?
         let home = tmp.path()
@@ -35,6 +35,21 @@ test "create and resume a real linked checkout without changing dirty files" {
         let result = create(home, root)?
         assert !result.reused && managed(home, result.worktree)
         assert owns(result.worktree, result.state)
+        std.sys.write_text("${result.worktree}/local", "modified")?
+        let resumed = create(home, result.worktree)?
+        assert resumed.reused && result.resource_id == resumed.resource_id
+        assert read("${resumed.worktree}/local") == "modified"
+    }
+}
+
+test "기본 저장소에 미커밋 파일이 있으면 생성을 거부하고 잠금을 해제한다" {
+    provide { std.sys.Host, Git.Cli, DependencyInstaller.Local } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move tmp)?
+        let home = tmp.path()
+        let root = "$home/team/repo"
+        std.sys.Fs.make_dir_all(root)?
+        let _ = git(root, ["init", "-b", "trunk"])?
         std.sys.write_text("$root/local", "keep")?
         let rejected = try { let _ = create(home, root)?; false } catch {
             Refused { reason } => reason.contains("uncommitted"),
@@ -42,9 +57,5 @@ test "create and resume a real linked checkout without changing dirty files" {
         }
         assert rejected && read("$root/local") == "keep"
         assert !std.sys.Fs.exists("$root/.git/worktree-task.lock")?
-        std.sys.write_text("${result.worktree}/local", "modified")?
-        let resumed = create(home, result.worktree)?
-        assert resumed.reused && result.resource_id == resumed.resource_id
-        assert read("${resumed.worktree}/local") == "modified"
     }
 }

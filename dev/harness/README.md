@@ -1,0 +1,23 @@
+# 검증 계약
+
+`make verify`는 제품의 `blood check`, `blood test`, `blood lint --dead`와 `make harness`를 실행한다. CI도 같은 명령을 쓴다. `make harness`는 이 독립 패키지를 검사하고 자체 테스트와 CLI 계약 테스트를 실행한 뒤 루트 패키지의 컴파일러 질의 결과를 검증한다. CLI 테스트는 제품 바이너리를 임시로 빌드하므로 하네스 테스트의 이전 성공 결과를 재사용하지 않는다.
+
+| 코드 | 통과 기준 | 근거 |
+| --- | --- | --- |
+| SPEC001 | `mose.create`, `mose.inspect`에는 깊이 1인 명세가 있다. 다른 제품 함수에는 직접 또는 간접 명세가 있다. `main`과 `usage`는 CLI 테스트 영역이다. | `blood map --sig --all`의 `fn`, `blood test --list --all-reaching <함수>`의 `choices.depth` |
+| SPEC002 | 테스트 제목에 한글 완성형 음절이 있다. | `blood map --kind test --all` |
+| SPEC003 | 프로젝트 접두사와 양쪽 공백을 제외한 명세명이 중복되지 않는다. | 같은 목록 |
+| SPEC004 | 현재 환경에서 제외된 테스트가 없다. | `blood test --list`의 `exclusions` |
+| ARCH001 | `std.sys.Process`가 선언된 시그니처는 `Git.Cli`, `Docker.Cli`, `DependencyInstaller.Local` 레이어에 한정한다. | `blood map --sig --all` |
+| ARCH002 | `std.sys.Stdio`는 `main`, `usage`, 설치 경고를 출력하는 `DependencyInstaller.Local`에서만 허용한다. | 같은 목록 |
+| CLI 계약 | `wt`와 `worktree` 양쪽에서 `create`와 `cleanup-plan`의 텍스트 및 JSON 결과, 재진입 식별자와 승인 여부를 확인한다. | 임시 HOME과 Git 저장소에서 빌드한 바이너리 실행 |
+
+컴파일러 질의에 `--json`을 붙인다. 관련 테스트가 없다는 명시적인 응답은 SPEC001 위반이다. 질의 실패·목록 누락·JSON 해석 오류도 검증 실패로 처리한다. `make spec`은 제품의 명세만 출력한다.
+
+## 해석의 한계
+
+깊이는 컴파일러가 찾은 도달 관계로, 실행된 분기나 단언의 정확도를 뜻하지 않는다. `fn` 이외의 서비스 연산·레이어 메서드는 개별 테스트 존재 검사 대상이 아니다. 시그니처 검사는 공개된 의존성 정보에 한정되므로 내부 `provide` 사용과 새 명령의 검증 대상 등록은 리뷰에서 확인한다. 한글 문장의 품질과 조건별 동작도 리뷰 대상이다.
+
+## 실험과 재사용
+
+컴파일러 질의(`query`), 정책(`check_*`), 실제 바이너리 계약을 분리해 둔다. 두 번째 프로젝트에서 같은 규칙이 필요할 때 질의와 공통 정책만 추출하고 대상 이름·예외·CLI 동작은 프로젝트에 둔다. 컴파일러 자체의 개선이 필요하면 `mose` 없이 재현 가능한 작은 패키지, 기대 결과와 실제 JSON, 도구 버전을 먼저 준비한다.
