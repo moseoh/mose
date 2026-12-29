@@ -8,6 +8,8 @@ blood build -o mose
 ./mose worktree cleanup-plan "$HOME/.worktree/owner/repo/task"
 ```
 
+`wt` is an alias for `worktree` on every subcommand.
+
 ## `worktree cleanup-plan <absolute-worktree-path>`
 
 Read-only resource inventory. **Never treat a successful exit or an empty list as permission to delete.** Review the evidence and get approval separately.

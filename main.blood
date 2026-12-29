@@ -124,8 +124,8 @@ fn inspect(home: str, path: str) -> Plan needs { std.sys.Fs, std.sys.Process } {
 pub fn main() needs { std.os.Libc } fails { std.sys.IoError } {
     provide { std.sys.Host } {
         let args = std.os.args()
-        if args.len() != 3 || args[0] != "worktree" || args[1] != "cleanup-plan" {
-            std.sys.Stdio.eprintln("usage: mose worktree cleanup-plan <absolute-worktree-path>")
+        if args.len() != 3 || (args[0] != "worktree" && args[0] != "wt") || args[1] != "cleanup-plan" {
+            std.sys.Stdio.eprintln("usage: mose (worktree|wt) cleanup-plan <absolute-worktree-path>")
             std.os.exit(2)
             return
         }
