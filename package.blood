@@ -2,4 +2,5 @@ Package {
     name: "mose"
     version: "0.1.0"
     entry: "mose.main"
+    ffi: Ffi {}
 }

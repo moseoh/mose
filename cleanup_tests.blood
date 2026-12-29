@@ -1,0 +1,70 @@
+namespace mose
+
+test "only a managed worktree root can select State" {
+    assert managed("/home/test", "/home/test/.worktree/org/repo/work-ABC")
+    assert !managed("/home/test", "/home/test/.worktree/org/repo/work-ABC/src")
+    assert !managed("/home/test", "/home/test/.worktree/org/../work-ABC")
+    assert !managed("/home/test", "/home/test/.worktree/org//work-ABC")
+    assert !managed("/home/test", "/home/other/.worktree/org/repo/work-ABC")
+}
+
+test "resource ID matches the existing worktree creator" {
+    assert resource_id("/home/test/.worktree-state/org/repo/work-ABC", "work-ABC") == "wt-work-abc-0343f08a"
+}
+
+test "State marker and both Git links must agree" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/state")?
+        std.sys.Fs.make_dir_all("/tree")?
+        std.sys.Fs.make_dir_all("/repo/.git/worktrees/task")?
+        std.sys.write_text("/state/.worktree.json", r#"{"worktree":"/tree","gitDir":"/repo/.git/worktrees/task"}"#)?
+        std.sys.write_text("/tree/.git", "gitdir: /repo/.git/worktrees/task\n")?
+        let link = "/repo/.git/worktrees/task/gitdir"
+        std.sys.write_text(link, "/other/.git\n")?
+        assert !owns("/tree", "/state")
+        std.sys.write_text(link, "/tree/.git\n")?
+        assert owns("/tree", "/state")
+        std.sys.write_text("/tree/.git", "gitdir: /other\n")?
+        assert !owns("/tree", "/state")
+    }
+}
+
+fn sample() -> Plan { Plan { worktree: "/tree", state: "/state", resource_id: "wt-test" } }
+
+test "missing records and local data require review" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/state/data")?
+        std.sys.write_text("/state/data/keep", "important")?
+        let plan = sample()
+        inventory(mut plan)
+        assert plan.review.contains("manifest-missing")
+        assert plan.review.contains("data-not-empty")
+        assert plan.approval_required
+        assert std.sys.Fs.read_text("/state/data/keep")? == "important"
+    }
+}
+
+test "invalid or foreign manifests cannot supply candidates" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/state")?
+        for text in ["{", r#"{"resource_id":"other","container_id":"foreign"}"#] {
+            std.sys.write_text("/state/resources.json", text)?
+            let plan = sample()
+            inventory(mut plan)
+            assert !plan.blockers.is_empty()
+            assert plan.recorded_containers.is_empty()
+        }
+    }
+}
+
+test "nested records are deduplicated without printing other fields" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/state")?
+        std.sys.write_text("/state/resources.json", r#"{"resource_id":"wt-test","db":[{"container_id":"abc"},{"container_id":"abc"}],"password":"private"}"#)?
+        let plan = sample()
+        inventory(mut plan)
+        assert plan.recorded_containers.len() == 1
+        assert plan.recorded_containers[0] == "abc"
+        assert !std.json.encode(plan).contains("private")
+    }
+}
