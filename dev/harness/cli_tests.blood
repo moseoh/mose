@@ -30,11 +30,13 @@ case "$1 $2" in
       *) printf '{"kind":"volume","name":"%s","id":"%s","created":"today","project":"PROJECT"}\n' "$6" "$6" ;;
     esac ;;
   'volume ls')
+    if test "$4" = label=com.docker.compose.project; then printf 'PROJECT\nPROJECT\nPROJECT\nPROJECT\n'; exit 0; fi
     if test -f empty; then exit 0; fi
     test "$5" = 'label=com.docker.compose.project=PROJECT' || exit 2
     if ! test -f removed; then echo PROJECT_data; fi
     echo PROJECT_keep; echo PROJECT_shared; echo fixed ;;
   'container ls')
+    if test "$4" = label=com.docker.compose.project; then test "$7" = --all && echo PROJECT; exit; fi
     if test -f empty; then exit 0; fi
     if test "$3" = --all; then echo outside
     else test "$5" = 'label=com.docker.compose.project=PROJECT' && test "$6" = --all && test "$7" = --no-trunc || exit 2; fi
@@ -79,6 +81,13 @@ test "두 별칭에서 수동 등록 없이 작업 트리와 Compose 리소스�
         let removed = isolated(home, exe, ["resource", "register", created.worktree.clone(), "volume", "data"])?
         assert removed.status == .Code(2)
         for alias in ["wt", "worktree"] {
+            let rows = isolated(home, exe, [alias.clone(), "list", "--json"])?
+            assert rows.status == .Code(0)
+            let row = std.json.Value.parse(rows.stdout)?.get("worktrees")?.at(0)?
+            assert row.get("worktree")?.as_str() == .Some(created.worktree.clone())
+            assert row.get("containers")?.as_u64() == .Some(1) && row.get("volumes")?.as_u64() == .Some(4)
+            let summary = isolated(home, exe, [alias.clone(), "list"])?
+            assert summary.status == .Code(0) && summary.stdout.contains("paired")
             for action in ["create", "inspect", "cleanup-plan"] {
                 let text = isolated(home, exe, [alias.clone(), action.clone(), created.worktree.clone()])?
                 assert text.status == .Code(0) && text.stdout.starts_with("Worktree: ")

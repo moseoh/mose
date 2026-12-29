@@ -60,11 +60,16 @@ fn directory(path: str) -> bool needs { std.sys.Fs } {
     meta.kind == .Dir
 }
 
-fn owns(path: str, state: str) -> bool needs { std.sys.Fs } {
-    let marker = std.json.decode_value_bytes(read("$state/.worktree.json"), 8) ?? return false
+fn owned_git_dir(path: str, state: str) -> str needs { std.sys.Fs } {
+    let marker = std.json.decode_value_bytes(read("$state/.worktree.json"), 8) ?? return ""
     let dir = field(marker, "gitDir")
-    dir.starts_with("/") && field(marker, "worktree") == path &&
-        read("$path/.git").trim() == "gitdir: $dir" && read("$dir/gitdir").trim() == "$path/.git"
+    if dir.starts_with("/") && field(marker, "worktree") == path &&
+        read("$path/.git").trim() == "gitdir: $dir" && read("$dir/gitdir").trim() == "$path/.git" { return dir }
+    ""
+}
+
+fn owns(path: str, state: str) -> bool needs { std.sys.Fs } {
+    !owned_git_dir(path, state).is_empty()
 }
 
 // Older manifests nest container_id under per-engine or per-version objects.
@@ -187,12 +192,12 @@ fn render_plan(plan: Plan, json: bool) -> str {
 }
 
 fn usage() -> u8 needs { std.sys.Stdio } {
-    std.sys.Stdio.eprintln("Usage: mose (worktree|wt) create [root] | inspect <path> | cleanup-plan <path> [--keep-volume NAME] | delete <path> --approve TOKEN [--keep-volume NAME] (append --json)")
+    std.sys.Stdio.eprintln("Usage: mose (worktree|wt) list | create [root] | inspect <path> | cleanup-plan <path> [--keep-volume NAME] | delete <path> --approve TOKEN [--keep-volume NAME] (append --json)")
     2
 }
 
 pub fn main() -> u8 fails { std.sys.IoError } {
-    provide { std.sys.Host, Git.Cli, Docker.Cli, Cleanup.Cli, DependencyInstaller.Local } {
+    provide { std.sys.Host, Git.Cli, Docker.Cli, ComposeIndex.Cli, Cleanup.Cli, DependencyInstaller.Local } {
         let args = std.os.args()
         let n = args.len()
         if n < 2 { return usage() }
@@ -200,6 +205,14 @@ pub fn main() -> u8 fails { std.sys.IoError } {
         let json = args[n-1] == "--json"
         let count = if json { n-1 } else { n }
         if args[0] != "worktree" && args[0] != "wt" { return usage() }
+        if args[1] == "list" && count == 2 {
+            let report = try { list_worktrees(home)? } catch {
+                Refused { reason } => { std.sys.Stdio.eprintln(reason); return 1 },
+                std.sys.IoError { path, kind } => { std.sys.Stdio.eprintln("$path: $kind"); return 1 },
+            }
+            std.sys.Stdio.write_out("${render_list(report, json)}\n")?
+            return 0
+        }
         if count >= 3 && args[2].starts_with("-") { return usage() }
         if args[1] == "cleanup-plan" || args[1] == "delete" {
             if count < 3 || (count - 3) % 2 != 0 { return usage() }

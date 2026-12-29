@@ -30,6 +30,16 @@ blood show --callers mose.prepare_state  # direct callers
 3. After approval, run `make integration-apply RUN='<run directory>' APPROVE='<reviewed token>'` within two hours while the probes are running. Use only the private run directory you just created: it contains the executable under test. The test checks that changing the keep list invalidates approval, applies the approved plan, and verifies B's data, shared data and the kept volume's creation time.
 4. Review the remaining test fixtures separately before cleanup. The test intentionally leaves B, its `_data` volume, A's `_keep` and `_shared` volumes, and the run directory for inspection. The probes stop after two hours; volumes persist. Keep the run directory until cleanup is complete. It contains both worktree paths (`a.json`, `b.json`), container IDs (`a.id`, `b.id`) and the Compose files.
 
+## `wt list [--json]`
+
+Run from any directory to list managed paths across all repositories under `~/.worktree` and `~/.worktree-state`. Rows are sorted by owner, repository and task. The text path is relative to `~/.worktree`; JSON returns `worktrees` and `warnings` with both absolute paths per row (the expected path for a missing side).
+
+- `paired`: the State marker and both Git pointers agree and HEAD names a branch. `detached`: those links agree but HEAD is a commit ID.
+- `worktree-only` / `state-only`: only one of the two managed directories exists. An external checkout can also have State only here. `unverified`: both directories exist but the links or HEAD could not be verified.
+- `CTR` and `VOL` are Compose label counts in the current Docker context, including stopped containers. Two bulk queries cover all tasks. An unavailable count is `?` (`null` in JSON) with a warning, not zero. The list still succeeds when Docker is offline.
+
+This is not a dirty-file or deletion safety check. Use `wt inspect` for individual resource identities and `wt cleanup-plan` before considering deletion.
+
 ## `wt create [repository-root] [--json]`
 
 ```sh

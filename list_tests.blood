@@ -1,0 +1,97 @@
+namespace mose
+
+layer ComposeIndex.Fixture: ComposeIndex {
+    fn projects(kind: str) -> Vec<str> {
+        let id = resource_id("/home/.worktree-state/org/repo/paired", "paired")
+        if kind == "container" { return [id.clone(), "unrelated", id.clone()] }
+        [id.clone()]
+    }
+}
+
+layer ComposeIndex.Partial: ComposeIndex {
+    fn projects(kind: str) -> Vec<str> fails { Refused } {
+        if kind == "volume" { fail Refused { reason: "offline" } }
+        []
+    }
+}
+
+fn listed_fixture() needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
+    let tree = "/home/.worktree/org/repo/paired"
+    let state = "/home/.worktree-state/org/repo/paired"
+    let dir = "/repo/.git/worktrees/task"
+    std.sys.Fs.make_dir_all(tree)?
+    std.sys.Fs.make_dir_all(state)?
+    std.sys.Fs.make_dir_all(dir)?
+    std.sys.write_text("$tree/.git", "gitdir: $dir")?
+    std.sys.write_text("$dir/gitdir", "$tree/.git")?
+    std.sys.write_text("$dir/HEAD", "ref: refs/heads/work/topic\n")?
+    prepare_state(tree, state, dir)?
+    std.sys.write_text("$state/runtime.env", "secret-value")?
+}
+
+test "전체 목록은 작업과 상태를 하나로 합치고 해당 프로젝트의 리소스만 집계한다" {
+    provide { std.sys.MemFs, ComposeIndex.Fixture } {
+        listed_fixture()?
+        let report = list_worktrees("/home")?
+        assert report.worktrees.len() == 1
+        let row = report.worktrees[0]
+        assert row.repository == "org/repo" && row.branch == "work/topic"
+        assert row.status == "paired" && row.containers == .Some(2) && row.volumes == .Some(1)
+        assert !render_list(report, true).contains("secret-value")
+        assert render_list(report, false).contains("work/topic")
+    }
+}
+
+test "한쪽만 남은 작업도 저장소와 작업 이름 순으로 표시한다" {
+    provide { std.sys.MemFs, ComposeIndex.Fixture } {
+        std.sys.Fs.make_dir_all("/home/.worktree/z/repo/work")?
+        std.sys.Fs.make_dir_all("/home/.worktree-state/a/repo/state")?
+        let report = list_worktrees("/home")?
+        assert report.worktrees.len() == 2
+        assert report.worktrees[0].status == "state-only"
+        assert report.worktrees[1].status == "worktree-only"
+        assert !std.sys.Fs.exists("/home/.worktree-state/z/repo/work")?
+    }
+}
+
+test "볼륨을 조회할 수 없으면 컨테이너 수는 유지하고 볼륨 수는 미확인으로 표시한다" {
+    provide { std.sys.MemFs, ComposeIndex.Partial } {
+        listed_fixture()?
+        let report = list_worktrees("/home")?
+        assert report.worktrees[0].containers == .Some(0)
+        assert report.worktrees[0].volumes.is_none()
+        assert report.warnings.contains("volumes-unavailable")
+        assert render_list(report, true).contains("\"volumes\":null")
+    }
+}
+
+test "소유권 기록이 일치하지 않으면 브랜치를 신뢰하지 않는다" {
+    provide { std.sys.MemFs, ComposeIndex.Fixture } {
+        listed_fixture()?
+        std.sys.write_text("/repo/.git/worktrees/task/gitdir", "/other/.git")?
+        let report = list_worktrees("/home")?
+        assert report.worktrees[0].status == "unverified" && report.worktrees[0].branch.is_empty()
+    }
+}
+
+test "분리된 HEAD와 잘못된 참조를 구분하고 제어 문자가 있는 브랜치 이름은 출력하지 않는다" {
+    provide { std.sys.MemFs, ComposeIndex.Fixture } {
+        listed_fixture()?
+        let head = "/repo/.git/worktrees/task/HEAD"
+        std.sys.write_text(head, "0123456789abcdef0123456789abcdef01234567\n")?
+        assert list_worktrees("/home")?.worktrees[0].status == "detached"
+        for invalid in ["zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz", "ref: refs/heads/work/\tunsafe"] {
+            std.sys.write_text(head, invalid)?
+            let report = list_worktrees("/home")?
+            assert report.worktrees[0].status == "unverified"
+            assert !render_list(report, false).contains("unsafe")
+        }
+    }
+}
+
+test "작업 폴더가 없는 새 환경은 빈 목록을 반환한다" {
+    provide { std.sys.MemFs, ComposeIndex.Partial } {
+        let report = list_worktrees("/home")?
+        assert report.worktrees.is_empty() && report.warnings.is_empty()
+    }
+}
