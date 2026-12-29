@@ -1,0 +1,126 @@
+namespace mose
+
+// Separate authority to mutate Docker from the inventory service.
+service Cleanup {
+    fn external_volumes(tree: str, state: str, containers: Vec<str>) -> Vec<str> fails { Refused };
+    fn local_key(name: str) -> str fails { Refused };
+    fn container_owned(id: str, tree: str) -> bool fails { Refused };
+    fn remove(item: Resource) fails { Refused };
+}
+
+fn overlaps(source: str, path: str) -> bool {
+    source == path || source == "/" || source.starts_with("$path/") || path.starts_with("$source/")
+}
+
+fn check_mounts(text: str, tree: str, state: str, mut volumes: Vec<str>) fails { Refused } {
+    let mounts = std.json.decode<Vec<std.json.Value>>(text) ?? fail Refused { reason: "mounts-unreadable" }
+    for mount in mounts {
+        let kind = field(mount, "Type")
+        if kind == "volume" {
+            let name = field(mount, "Name")
+            if name.is_empty() { fail Refused { reason: "mounts-unreadable" } }
+            volumes.push(name)
+        } else if kind == "bind" {
+            let source = field(mount, "Source")
+            if source.is_empty() || overlaps(source, tree) || overlaps(source, state) {
+                fail Refused { reason: "external-bind-mount" }
+            }
+        } else if kind.is_empty() { fail Refused { reason: "mounts-unreadable" } }
+    }
+}
+
+layer Cleanup.Cli: Cleanup needs { std.sys.Process } {
+    fn external_volumes(tree: str, state: str, containers: Vec<str>) -> Vec<str> fails { Refused } {
+        // Include stopped containers. Never infer exclusive use from a project label.
+        let cmd = std.sys.command("docker")
+        cmd.timeout_ns = 10000000000
+        cmd.args = ["container", "ls", "--all", "--no-trunc", "--quiet"]
+        let all = std.sys.Process.run(cmd) ?? fail Refused { reason: "usage-unavailable" }
+        let volumes: Vec<str> = []
+        for id in all.stdout.lines() {
+            if id.is_empty() || containers.contains(id) { continue }
+            cmd.args = ["container", "inspect", "--format", "{{json .Mounts}}", "--", id.clone()]
+            let result = std.sys.Process.run(cmd) ?? fail Refused { reason: "mounts-unavailable" }
+            check_mounts(result.stdout, tree, state, mut volumes)?
+        }
+        volumes
+    }
+
+    fn container_owned(id: str, tree: str) -> bool fails { Refused } {
+        let cmd = std.sys.command("docker")
+        cmd.timeout_ns = 5000000000
+        let format = r#"{{if index .Config.Labels "com.docker.compose.service"}}{{index .Config.Labels "com.docker.compose.project.working_dir"}}{{end}}"#
+        cmd.args = ["container", "inspect", "--format", format, "--", id.clone()]
+        let result = std.sys.Process.run(cmd) ?? fail Refused { reason: "container-owner-unavailable" }
+        let root = result.stdout.trim()
+        root == tree || (root.starts_with("$tree/") && std.path.normalize(root) == root)
+    }
+
+    fn local_key(name: str) -> str fails { Refused } {
+        let cmd = std.sys.command("docker")
+        cmd.timeout_ns = 5000000000
+        let format = r#"{{if and (eq .Driver "local") (not .Options) .Labels}}{{index .Labels "com.docker.compose.volume"}}{{end}}"#
+        cmd.args = ["volume", "inspect", "--format", format, "--", name.clone()]
+        let result = std.sys.Process.run(cmd) ?? fail Refused { reason: "volume-label-unavailable" }
+        result.stdout.trim()
+    }
+
+    fn remove(item: Resource) fails { Refused } {
+        let cmd = std.sys.command("docker")
+        cmd.timeout_ns = 30000000000
+        if item.kind == "container" {
+            cmd.args = ["container", "stop", "--", item.id.clone()]
+            let _ = std.sys.Process.run(cmd) ?? fail Refused { reason: "stop-failed:${item.id}" }
+        }
+        // No force and no container -v: the engine must refuse volumes still in use.
+        cmd.args = [item.kind.clone(), "rm", "--", item.id.clone()]
+        let _ = std.sys.Process.run(cmd) ?? fail Refused { reason: "remove-failed:${item.id}" }
+    }
+}
+
+fn volume_reason(item: Resource, key: str, requested: Vec<str>, shared: Vec<str>) -> str {
+    if requested.contains(item.name) { return "requested" }
+    if shared.contains(item.name) { return "shared" }
+    if key.is_empty() || item.name != "${item.project}_$key" { return "custom-or-external" }
+    ""
+}
+
+fn select_docker(mut plan: Plan, keep: Vec<str>) needs { Cleanup } fails { Refused } {
+    for name in keep {
+        if !plan.compose_volumes.contains(name) { fail Refused { reason: "unknown-keep-volume:$name" } }
+    }
+    let shared = Cleanup.external_volumes(plan.worktree, plan.state, plan.compose_containers)?
+    for item in plan.resources {
+        if item.kind == "container" {
+            if !Cleanup.container_owned(item.id, plan.worktree)? { fail Refused { reason: "container-owner-unverified:${item.name}" } }
+            plan.remove_containers.push(item.id.clone())
+            continue
+        }
+        let reason = volume_reason(item, Cleanup.local_key(item.name)?, keep, shared)
+        if reason.is_empty() { plan.remove_volumes.push(item.name.clone()) }
+        else {
+            plan.keep_volumes.push(item.name.clone())
+            plan.review.push("keep-volume:${item.name}:$reason")
+        }
+    }
+}
+
+fn remove_docker(plan: Plan) needs { Docker, Cleanup } fails { Refused } {
+    for item in plan.resources {
+        if item.kind == "volume" {
+            if !plan.remove_volumes.contains(item.name) { continue }
+            let users = Cleanup.external_volumes(plan.worktree, plan.state, [])?
+            if !volume_reason(item, Cleanup.local_key(item.name)?, [], users).is_empty() {
+                fail Refused { reason: "volume-no-longer-private:${item.name}" }
+            }
+        } else if !plan.remove_containers.contains(item.id) { fail Refused { reason: "unplanned-container" } }
+        if Docker.lookup(item.kind, item.id)? != item { fail Refused { reason: "identity-changed:${item.id}" } }
+        Cleanup.remove(item)?
+    }
+    let remaining = Plan { worktree: plan.worktree.clone(), resource_id: plan.resource_id.clone() }
+    discover(mut remaining)
+    if !remaining.blockers.is_empty() || !remaining.compose_containers.is_empty() || remaining.compose_volumes != plan.keep_volumes {
+        fail Refused { reason: "docker-inventory-changed" }
+    }
+    let _ = Cleanup.external_volumes(plan.worktree, plan.state, [])?
+}

@@ -67,9 +67,6 @@ test "작업 소유권을 확인하면 해당 프로젝트의 컨테이너와 �
         assert result.compose_containers == ["aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"]
         assert result.compose_volumes == ["data"]
         assert result.review.is_empty()
-        let plan = cleanup_plan("/home", tree)
-        assert plan.resources == result.resources
-        assert plan.review.contains("verify-exclusive-use") && plan.review.contains("preserve-volume-data")
         assert !std.sys.Fs.exists("$state/resources.json")?
     }
 }

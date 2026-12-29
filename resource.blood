@@ -48,6 +48,7 @@ fn discover(mut plan: Plan) needs { Docker } {
             plan.blockers.push("${kind}s-unavailable")
             continue
         }
+        refs.sort()
         for reference in refs {
             let item = Docker.lookup(kind, reference) ?? {
                 plan.blockers.push("inspect-failed:$kind:$reference")
@@ -75,11 +76,4 @@ fn compare_records(mut plan: Plan, previous: Vec<Resource>) {
     for row in previous {
         if !plan.resources.contains(row) { plan.blockers.push("recorded-identity-changed:${row.kind}:${row.id}") }
     }
-}
-
-fn cleanup_plan(home: str, tree: str) -> Plan needs { std.sys.Fs, Docker } {
-    let plan = inspect(home, tree)
-    if !plan.resources.is_empty() { plan.review.push("verify-exclusive-use") }
-    if !plan.compose_volumes.is_empty() { plan.review.push("preserve-volume-data") }
-    plan
 }

@@ -1,0 +1,115 @@
+namespace mose
+
+fn volume_fixture(name: str) -> Resource {
+    Resource { kind: "volume", name: name.clone(), id: name.clone(), engine: "engine", project: "wt-task", created: "today" }
+}
+
+test "기본 이름과 Compose 라벨이 일치하는 로컬 전용 볼륨만 기본 삭제한다" {
+    let item = volume_fixture("wt-task_db")
+    assert volume_reason(item, "db", [], []) == ""
+    assert volume_reason(item, "db", ["wt-task_db"], []) == "requested"
+    assert volume_reason(item, "db", [], ["wt-task_db"]) == "shared"
+    assert volume_reason(item, "", [], []) == "custom-or-external"
+    assert volume_reason(volume_fixture("stable"), "db", [], []) == "custom-or-external"
+}
+
+test "승인 후 대상이나 보존 목록이 바뀌면 같은 승인값을 쓸 수 없다" {
+    let plan = sample()
+    plan.remove_volumes.push("wt-task_db")
+    let before = approval_id(plan)
+    plan.remove_volumes.clear()
+    plan.keep_volumes.push("wt-task_db")
+    assert approval_id(plan) != before
+}
+
+test "다른 컨테이너의 볼륨 사용과 작업 경로 안의 바인드 마운트를 구분한다" {
+    let users: Vec<str> = []
+    check_mounts(r#"[{"Type":"volume","Name":"data"},{"Type":"bind","Source":"/tree-backup"}]"#, "/tree", "/state", mut users)?
+    assert users == ["data"]
+    for source in ["/tree/src", "/state", "/"] {
+        let refused = try {
+            check_mounts("[{\"Type\":\"bind\",\"Source\":\"$source\"}]", "/tree", "/state", mut users)?
+            false
+        } catch { Refused { reason } => reason == "external-bind-mount" }
+        assert refused
+    }
+}
+
+layer Docker.Empty: Docker {
+    fn lookup(kind: str, reference: str) -> Resource fails { Refused } { fail Refused { reason: "unexpected" } }
+    fn list_project(kind: str, id: str) -> Vec<str> { [] }
+}
+
+layer Cleanup.Empty: Cleanup {
+    fn external_volumes(tree: str, state: str, containers: Vec<str>) -> Vec<str> { [] }
+    fn local_key(name: str) -> str { "db" }
+    fn container_owned(id: str, tree: str) -> bool { false }
+    fn remove(item: Resource) fails { Refused } { fail Refused { reason: "unexpected" } }
+}
+
+test "상태 폴더에 데이터나 출처가 불명확한 파일이 있으면 정리하지 않는다" {
+    provide { std.sys.MemFs } {
+        let plan = sample()
+        std.sys.Fs.make_dir_all("/state/data")?
+        for file in ["/state/data/keep", "/state/unknown"] {
+            std.sys.write_text(file, "preserve")?
+            let refused = try { check_state(mut plan)?; false } catch {
+                Refused { reason } => reason.starts_with("preserve-state:"),
+                _ => ?,
+            }
+            assert refused && read(file) == "preserve"
+            std.sys.Fs.remove_os(std.path.OsPath.from_str(file))?
+        }
+    }
+}
+
+test "승인한 볼륨이 같은 이름으로 다시 생성되면 삭제 전에 중단한다" {
+    provide { Docker.Fixture, Cleanup.Empty } {
+        let plan = sample()
+        let id = resource_id("/home/.worktree-state/org/repo/task", "task")
+        let item = Docker.lookup("volume", "${id}_db")?
+        item.created = "previous"
+        plan.resources.push(item.clone())
+        plan.remove_volumes.push(item.id.clone())
+        let reason = try { remove_docker(plan)?; "" } catch { Refused { reason } => reason.clone() }
+        assert reason.starts_with("identity-changed:")
+    }
+}
+
+test "승인한 작업만 삭제하고 Git 브랜치와 기본 저장소를 보존한다" {
+    provide { std.sys.Host, Git.Cli, Docker.Empty, Cleanup.Empty, DependencyInstaller.Local } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move tmp)?
+        let home = tmp.path()
+        let root = "$home/team/repo"
+        std.sys.Fs.make_dir_all(root)?
+        let _ = git(root, ["init", "-b", "main"])?
+        let _ = git(root, ["-c", "user.name=Test", "-c", "user.email=test@example.invalid", "-c", "commit.gpgSign=false", "-c", "core.hooksPath=/dev/null", "commit", "--allow-empty", "-m", "initial"])?
+        let task = create(home, root)?
+        let branch = git(task.worktree, ["symbolic-ref", "HEAD"])?
+        let locked = git(root, ["worktree", "lock", task.worktree.clone()])?
+        assert locked.is_empty() && cleanup_plan(home, task.worktree, []).approval.is_empty()
+        let _ = git(root, ["worktree", "unlock", task.worktree.clone()])?
+        let plan = cleanup_plan(home, task.worktree, [])
+        assert plan.blockers.is_empty() && !plan.approval.is_empty()
+        std.sys.write_text("${task.state}/task.md", "keep")?
+        let refused = try { let _ = delete_worktree(home, task.worktree, [], plan.approval)?; false } catch {
+            Refused { .. } => true,
+            _ => ?,
+        }
+        assert refused && directory(task.worktree) && read("${task.state}/task.md") == "keep"
+        let info = git(root, ["rev-parse", "--path-format=absolute", "--git-common-dir"])?
+        std.sys.write_text("$info/info/exclude", "node_modules/\n.env\n")?
+        std.sys.Fs.make_dir_all("${task.worktree}/node_modules")?
+        std.sys.write_text("${task.worktree}/node_modules/cache", "generated")?
+        std.sys.write_text("${task.worktree}/.env", "keep")?
+        let secret = cleanup_plan(home, task.worktree, [])
+        assert secret.approval.is_empty() && !secret.blockers.is_empty()
+        std.sys.Fs.remove_os(std.path.OsPath.from_str("${task.worktree}/.env"))?
+        let next = cleanup_plan(home, task.worktree, [])
+        assert next.generated == ["node_modules/"]
+        let _ = delete_worktree(home, task.worktree, [], next.approval)?
+        assert !directory(task.worktree) && !directory(task.state) && directory(root)
+        assert git(root, ["rev-parse", branch.clone()])? == next.head
+    }
+}

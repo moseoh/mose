@@ -1,0 +1,110 @@
+namespace mose
+
+@derive(std.Json)
+struct Deleted { worktree: str, state: str, removed_containers: Vec<str>, removed_volumes: Vec<str>, kept_volumes: Vec<str> }
+
+fn approval_id(plan: Plan) -> str {
+    std.enc.hex_str(std.crypto.sha256(std.json.encode(plan)))
+}
+
+fn check_git(mut plan: Plan) needs { Git, std.sys.Fs } fails { Refused } {
+    let tree = plan.worktree.clone()
+    let common = git(tree, ["rev-parse", "--path-format=absolute", "--git-common-dir"])?
+    let dir = git(tree, ["rev-parse", "--absolute-git-dir"])?
+    if !common.starts_with("/") || !dir.starts_with("$common/worktrees/") || read("$tree/.git").trim() != "gitdir: $dir" ||
+        git(tree, ["rev-parse", "--show-toplevel"])? != tree { fail Refused { reason: "not-linked-worktree" } }
+    if std.sys.Fs.exists("$dir/locked") ?? true { fail Refused { reason: "worktree-locked" } }
+    if !git(tree, ["status", "--porcelain", "--untracked-files=all", "--ignore-submodules=none"])?.is_empty() {
+        fail Refused { reason: "uncommitted-files" }
+    }
+    let ignored = git(tree, ["ls-files", "--others", "--ignored", "--exclude-standard", "--directory", "-z"])?
+    for name in ignored.split("\0") {
+        if name.is_empty() { continue }
+        if name != "node_modules/" && name != "dist/" && name != "coverage/" && name != ".DS_Store" {
+            fail Refused { reason: "ignored-files: inspect git ls-files --others --ignored --exclude-standard --directory" }
+        }
+        plan.generated.push(name.clone())
+    }
+    for line in git(tree, ["ls-files", "-v"])?.lines() {
+        if !line.is_empty() && !line.starts_with("H ") { fail Refused { reason: "nonstandard-index-flags" } }
+    }
+    if git(tree, ["for-each-ref", "--contains=HEAD", "--format=%(refname)", "refs/heads", "refs/remotes"])?.is_empty() {
+        fail Refused { reason: "unreferenced-head" }
+    }
+    plan.head = git(tree, ["rev-parse", "HEAD"])?
+    plan.common_dir = common.clone()
+}
+
+// Remove only enumerated task metadata and empty directories. A late arrival
+// makes rmdir fail rather than being swept up by a recursive State removal.
+fn check_state(mut plan: Plan) needs { std.sys.Fs } fails { Refused, std.sys.IoError } {
+    let state = plan.state.clone()
+    let listing = std.sys.Fs.list_lossless(state)?
+    if !listing.invalid.is_empty() { fail Refused { reason: "unknown-state-entry" } }
+    let files: Vec<str> = []
+    for entry in listing.entries {
+        let name = entry.name.clone()
+        if name == "data" || name == "vagrant" {
+            if !directory("$state/$name") { fail Refused { reason: "invalid-state-directory:$name" } }
+            let children = std.sys.Fs.list_lossless("$state/$name")?
+            if !children.entries.is_empty() || !children.invalid.is_empty() { fail Refused { reason: "preserve-state:$name" } }
+        } else if (name == ".worktree.json" || name == "task.md" || name == "runtime.env") && entry.kind == .File {
+            files.push(name.clone())
+        } else { fail Refused { reason: "preserve-state:$name" } }
+    }
+    files.sort()
+    let fingerprint = ""
+    for name in files {
+        let bytes = std.sys.Fs.read_regular_bounded_nofollow("$state/$name", 4194304)?
+        fingerprint.push("$name:${std.enc.hex_str(std.crypto.sha256(bytes.view_of()))}\n")
+    }
+    plan.state_files = files.clone()
+    plan.state_version = std.enc.hex_str(std.crypto.sha256(fingerprint))
+}
+
+fn cleanup_plan(home: str, tree: str, keep: Vec<str>) -> Plan needs { std.sys.Fs, Git, Docker, Cleanup } {
+    let plan = inspect(home, tree)
+    if !plan.blockers.is_empty() { return plan }
+    try {
+        check_git(mut plan)?
+        check_state(mut plan)?
+        select_docker(mut plan, keep)?
+    } catch {
+        Refused { reason } => plan.blockers.push(reason.clone()),
+        std.sys.IoError { .. } => plan.blockers.push("state-unreadable"),
+    }
+    if plan.blockers.is_empty() { plan.approval = approval_id(plan) }
+    plan
+}
+
+fn delete_worktree(home: str, tree: str, keep: Vec<str>, approval: str) -> Deleted
+    needs { std.sys.Fs, Git, Docker, Cleanup } fails { Refused, std.sys.IoError } {
+    if approval.is_empty() || !worktree_owner(home, tree).blockers.is_empty() { fail Refused { reason: "ownership-or-approval-missing" } }
+    let common = git(tree, ["rev-parse", "--path-format=absolute", "--git-common-dir"])?
+    let lock = "$common/worktree-task.lock"
+    std.sys.Fs.create_dir(lock) ?? fail Refused { reason: "worktree-lock-unavailable" }
+    defer std.sys.Fs.remove_os(std.path.OsPath.from_str(lock))?
+    let plan = cleanup_plan(home, tree, keep)
+    if !plan.blockers.is_empty() || plan.approval != approval || plan.common_dir != common {
+        fail Refused { reason: "plan-changed-or-blocked: run wt cleanup-plan again" }
+    }
+    remove_docker(plan)?
+    let current = worktree_owner(home, tree)
+    if !current.blockers.is_empty() { fail Refused { reason: "ownership-changed" } }
+    check_git(mut current)?
+    check_state(mut current)?
+    if current.head != plan.head || current.common_dir != common || current.generated != plan.generated || current.state_version != plan.state_version {
+        fail Refused { reason: "checkout-or-state-changed" }
+    }
+    let _ = git(common, ["worktree", "remove", "--", tree.clone()])?
+    let state = plan.state.clone()
+    for name in ["data", "vagrant"] {
+        if directory("$state/$name") { std.sys.Fs.remove_os(std.path.OsPath.from_str("$state/$name"))? }
+    }
+    for name in plan.state_files {
+        if name != ".worktree.json" { std.sys.Fs.remove_os(std.path.OsPath.from_str("$state/$name"))? }
+    }
+    std.sys.Fs.remove_os(std.path.OsPath.from_str("$state/.worktree.json"))?
+    std.sys.Fs.remove_os(std.path.OsPath.from_str(state))?
+    Deleted { worktree: tree.clone(), state, removed_containers: plan.remove_containers.clone(), removed_volumes: plan.remove_volumes.clone(), kept_volumes: plan.keep_volumes.clone() }
+}
