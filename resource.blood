@@ -3,10 +3,7 @@ namespace mose
 @derive(std.Json, Eq)
 struct Resource { kind: str, name: str, id: str, created: str, engine: str, project: str }
 
-@derive(std.Json)
-struct Registration { resource: Resource, reused: bool }
-
-// Only request identity and the Compose label. A full inspect can contain secrets.
+// Request just the identity and Compose label, never the container environment.
 fn inspect_format(kind: str) -> str {
     if kind == "container" {
         r#"{"kind":"container","name":{{json .Name}},"id":{{json .Id}},"created":{{json .Created}},"project":{{if .Config.Labels}}{{json (index .Config.Labels "com.docker.compose.project")}}{{else}}""{{end}}}"#
@@ -35,68 +32,54 @@ fn valid_identity(item: Resource) -> bool {
     true
 }
 
-// Keep the legacy document intact except for the versioned section owned by mose.
+// Historical records are optional evidence, never a source of live candidates.
 fn records(doc: std.json.Value, project: str) -> Vec<Resource> fails { Refused } {
-    if field(doc, "resource_id") != project { fail Refused { reason: "manifest-owner-unverified" } }
     let raw = doc.get("mose_docker_v1") ?? return []
     let rows = std.json.decode<Vec<Resource>>(raw.encode()) ?? fail Refused { reason: "invalid-docker-records" }
-    let names = Set.new<str>()
-    let ids = Set.new<str>()
-    for i in 0..rows.len() {
-        let row = rows[i]
-        let entry = raw.at(i) ?? fail Refused { reason: "invalid-docker-records" }
-        if entry.len() != 6 || !valid_identity(row) || row.project != project || row.engine != rows[0].engine ||
-            !names.insert("${row.kind}:${row.name}") || !ids.insert("${row.kind}:${row.id}") {
-            fail Refused { reason: "invalid-docker-records" }
-        }
+    for row in rows {
+        if !valid_identity(row) || row.project != project { fail Refused { reason: "invalid-docker-records" } }
     }
     rows
 }
 
-fn save_registration(path: str, item: Resource) -> bool needs { std.sys.Fs } fails { Refused, std.sys.IoError } {
-    let fields = Map.new<str, std.json.Value>()
-    let rows: Vec<Resource> = []
-    if std.sys.Fs.exists(path)? {
-        let doc = std.json.decode_value_bytes(read(path), 64) ?? fail Refused { reason: "manifest-invalid" }
-        rows = records(doc, item.project)?
-        fields = std.json.decode<Map<str, std.json.Value>>(doc.encode()) ?? fail Refused { reason: "manifest-invalid" }
-        if fields.len() != doc.len() { fail Refused { reason: "duplicate-manifest-key" } }
-    } else { fields.insert("resource_id", .Str(item.project.clone())) }
-    for row in rows {
-        if row.engine != item.engine { fail Refused { reason: "docker-engine-changed" } }
-        if row == item { return true }
-        if row.kind == item.kind && (row.id == item.id || row.name == item.name) {
-            fail Refused { reason: "resource-conflict" }
+fn discover(mut plan: Plan) needs { Docker } {
+    for kind in ["container", "volume"] {
+        let refs = Docker.list_project(kind, plan.resource_id) ?? {
+            plan.blockers.push("${kind}s-unavailable")
+            continue
+        }
+        for reference in refs {
+            let item = Docker.lookup(kind, reference) ?? {
+                plan.blockers.push("inspect-failed:$kind:$reference")
+                continue
+            }
+            if item.project != plan.resource_id || item.kind != kind || item.id != reference || !valid_identity(item) {
+                plan.blockers.push("identity-mismatch:$kind:$reference")
+                continue
+            }
+            if !plan.resources.is_empty() && plan.resources[0].engine != item.engine {
+                plan.blockers.push("docker-engine-changed")
+                continue
+            }
+            if kind == "container" { plan.compose_containers.push(item.id.clone()) }
+            else { plan.compose_volumes.push(item.name.clone()) }
+            plan.resources.push(item)
         }
     }
-    rows.push(item.clone())
-    let value = std.json.Value.parse(std.json.encode(rows)) ?? fail Refused { reason: "encode-failed" }
-    fields.insert("mose_docker_v1", value)
-    let text = "${std.json.encode(fields)}\n"
-    if text.len() > 4194304 { fail Refused { reason: "manifest-too-large" } }
-    std.sys.Fs.write(path, std.bytes.of_str(text))?
-    false
 }
 
-struct ResourceRef { kind: str, reference: str }
+fn compare_records(mut plan: Plan, previous: Vec<Resource>) {
+    for id in plan.recorded_containers {
+        if !plan.compose_containers.contains(id) { plan.blockers.push("recorded-container-unverified:$id") }
+    }
+    for row in previous {
+        if !plan.resources.contains(row) { plan.blockers.push("recorded-identity-changed:${row.kind}:${row.id}") }
+    }
+}
 
-fn register(home: str, tree: str, target: ResourceRef) -> Registration
-    needs { std.sys.Fs, Git, Docker } fails { Refused, std.sys.IoError } {
-    if (target.kind != "container" && target.kind != "volume") || target.reference.is_empty() || target.reference.starts_with("-") {
-        fail Refused { reason: "invalid-resource" }
-    }
-    let owner = worktree_owner(home, tree)
-    if !owner.blockers.is_empty() { fail Refused { reason: owner.blockers[0].clone() } }
-    let common = git(tree, ["rev-parse", "--path-format=absolute", "--git-common-dir"])?
-    let lock = "$common/worktree-task.lock"
-    std.sys.Fs.create_dir(lock) ?? fail Refused { reason: "worktree-lock-unavailable" }
-    defer std.sys.Fs.remove_os(std.path.OsPath.from_str(lock))?
-    let dir = git(tree, ["rev-parse", "--absolute-git-dir"])?
-    if dir == common || read("$tree/.git").trim() != "gitdir: $dir" || !worktree_owner(home, tree).blockers.is_empty() {
-        fail Refused { reason: "ownership-unverified" }
-    }
-    let item = Docker.lookup(target.kind, target.reference)?
-    if item.project != owner.resource_id { fail Refused { reason: "project-mismatch" } }
-    let reused = save_registration("${owner.state}/resources.json", item)?
-    Registration { resource: item, reused }
+fn cleanup_plan(home: str, tree: str) -> Plan needs { std.sys.Fs, Docker } {
+    let plan = inspect(home, tree)
+    if !plan.resources.is_empty() { plan.review.push("verify-exclusive-use") }
+    if !plan.compose_volumes.is_empty() { plan.review.push("preserve-volume-data") }
+    plan
 }

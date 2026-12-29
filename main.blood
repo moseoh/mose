@@ -5,6 +5,7 @@ struct Plan {
     worktree: str,
     state: str = "",
     resource_id: str = "",
+    resources: Vec<Resource> = [],
     recorded_containers: Vec<str> = [],
     recorded_volumes: Vec<str> = [],
     compose_containers: Vec<str> = [],
@@ -74,7 +75,7 @@ fn collect_ids(value: std.json.Value, mut ids: Vec<str>) {
     }
 }
 
-fn inventory(mut plan: Plan) needs { std.sys.Fs } {
+fn inventory(mut plan: Plan) -> Vec<Resource> needs { std.sys.Fs } {
     let state = plan.state.clone()
     for name in ["data", "vagrant"] {
         if !directory("$state/$name") { plan.review.push("$name-unavailable"); continue }
@@ -82,16 +83,17 @@ fn inventory(mut plan: Plan) needs { std.sys.Fs } {
         if !entries.is_empty() { plan.review.push("$name-not-empty") }
     }
     let path = "$state/resources.json"
-    if !(std.sys.Fs.exists(path) ?? true) { plan.review.push("manifest-missing"); return }
-    let manifest = std.json.decode_value_bytes(read(path), 64) ?? { plan.blockers.push("manifest-invalid"); return }
-    if field(manifest, "resource_id") != plan.resource_id { plan.blockers.push("manifest-owner-unverified"); return }
-    let registered = records(manifest, plan.resource_id) ?? { plan.blockers.push("invalid-docker-records"); return }
+    if !(std.sys.Fs.exists(path) ?? true) { return [] }
+    let manifest = std.json.decode_value_bytes(read(path), 64) ?? { plan.blockers.push("manifest-invalid"); return [] }
+    if field(manifest, "resource_id") != plan.resource_id { plan.blockers.push("manifest-owner-unverified"); return [] }
+    let registered = records(manifest, plan.resource_id) ?? { plan.blockers.push("invalid-docker-records"); return [] }
     collect_ids(manifest, mut plan.recorded_containers)
     for item in registered {
         if item.kind == "volume" { plan.recorded_volumes.push(item.name.clone()) }
         else if !plan.recorded_containers.contains(item.id) { plan.recorded_containers.push(item.id.clone()) }
     }
     plan.review.push("verify-manifest-resources")
+    registered
 }
 
 service Docker {
@@ -144,9 +146,9 @@ fn worktree_owner(home: str, path: str) -> Plan needs { std.sys.Fs } {
 fn inspect(home: str, path: str) -> Plan needs { std.sys.Fs, Docker } {
     let plan = worktree_owner(home, path)
     if !plan.blockers.is_empty() { return plan }
-    inventory(mut plan)
-    plan.compose_containers = Docker.list_project("container", plan.resource_id) ?? { plan.review.push("containers-unavailable"); [] }
-    plan.compose_volumes = Docker.list_project("volume", plan.resource_id) ?? { plan.review.push("volumes-unavailable"); [] }
+    let previous = inventory(mut plan)
+    discover(mut plan)
+    compare_records(mut plan, previous)
     plan
 }
 
@@ -157,8 +159,9 @@ fn render_plan(plan: Plan, json: bool) -> str {
     if !plan.resource_id.is_empty() { text.push("Resource ID: ${plan.resource_id}\n") }
     for id in plan.recorded_containers { text.push("Recorded container: $id\n") }
     for name in plan.recorded_volumes { text.push("Recorded volume: $name\n") }
-    for id in plan.compose_containers { text.push("Compose container: $id\n") }
-    for name in plan.compose_volumes { text.push("Compose volume: $name\n") }
+    for item in plan.resources {
+        text.push("Compose ${item.kind}: ${item.name} (id=${item.id}, created=${item.created}, engine=${item.engine})\n")
+    }
     for item in plan.review { text.push("Review: $item\n") }
     for item in plan.blockers { text.push("Blocker: $item\n") }
     text.push("Read-only inventory. Verify ownership and obtain approval before cleanup.")
@@ -166,7 +169,7 @@ fn render_plan(plan: Plan, json: bool) -> str {
 }
 
 fn usage() -> u8 needs { std.sys.Stdio } {
-    std.sys.Stdio.eprintln("Usage: mose (worktree|wt) create [root] [--json] | cleanup-plan <absolute-worktree-path> [--json]\n       mose resource register <absolute-worktree-path> <container|volume> <id-or-name> [--json]")
+    std.sys.Stdio.eprintln("Usage: mose (worktree|wt) create [root] [--json] | (inspect|cleanup-plan) <absolute-worktree-path> [--json]")
     2
 }
 
@@ -178,23 +181,10 @@ pub fn main() -> u8 fails { std.sys.IoError } {
         let home = std.sys.Env.var("HOME") ?? ""
         let json = args[n-1] == "--json"
         let count = if json { n-1 } else { n }
-        if args[0] == "resource" && args[1] == "register" {
-            if count != 5 || (args[3] != "container" && args[3] != "volume") { return usage() }
-            let result = try { register(home, args[2], kind: args[3].clone(), reference: args[4].clone())? } catch {
-                Refused { reason } => { std.sys.Stdio.eprintln(reason); return 1 },
-                std.sys.IoError { path, kind } => { std.sys.Stdio.eprintln("$path: $kind"); return 1 },
-            }
-            if json { std.sys.Stdio.write_out("${std.json.encode(result)}\n")? }
-            else {
-                let label = if result.reused { "Already registered" } else { "Registered" }
-                std.sys.Stdio.write_out("$label: ${result.resource.kind} ${result.resource.name}\nID: ${result.resource.id}\nResource ID: ${result.resource.project}\n")?
-            }
-            return 0
-        }
         if args[0] != "worktree" && args[0] != "wt" { return usage() }
         if count > 3 || (count == 3 && args[2].starts_with("-")) { return usage() }
-        if args[1] == "cleanup-plan" && count == 3 {
-            let plan = inspect(home, args[2])
+        if (args[1] == "inspect" || args[1] == "cleanup-plan") && count == 3 {
+            let plan = if args[1] == "inspect" { inspect(home, args[2]) } else { cleanup_plan(home, args[2]) }
             std.sys.Stdio.write_out("${render_plan(plan, json)}\n")?
             return if plan.blockers.is_empty() { 0 } else { 1 }
         }
@@ -207,7 +197,7 @@ pub fn main() -> u8 fails { std.sys.IoError } {
         if json { std.sys.Stdio.write_out("${std.json.encode(result)}\n")? }
         else {
             std.sys.Stdio.write_out("Worktree: ${result.worktree}\nState: ${result.state}\nResource ID: ${result.resource_id}\n\n")?
-            std.sys.Stdio.write_out("- Work in Worktree. Scope private resources to Resource ID; keep shared resources separate.\n- State/runtime.env: local ports and secrets\n- State/task.md: task notes and PR link\n- State/data/: private data copies\n- State/vagrant/: VAGRANT_DOTFILE_PATH\n- State/resources.json: mose resource register <worktree> <container|volume> <id-or-name>\n")?
+            std.sys.Stdio.write_out("- Work in Worktree. Scope private resources to Resource ID; keep shared resources separate.\n- State/runtime.env: local ports and secrets\n- State/task.md: task notes and PR link\n- State/data/: private data copies\n- State/vagrant/: VAGRANT_DOTFILE_PATH\n- Compose: docker compose -p ${result.resource_id} up -d\n- Inventory: mose wt inspect ${result.worktree}\n")?
         }
         0
     }

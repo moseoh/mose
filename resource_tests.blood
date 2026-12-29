@@ -10,125 +10,64 @@ test "Docker 조회는 환경 변수를 요청하지 않고 볼륨의 생성 시
     assert item.project == "task" && item.engine == "local" && item.created == "2026-01-01T00:00:00Z"
 }
 
-layer Git.RegisterFixture: Git {
-    fn run(root: str, args: Vec<str>) -> str fails { Refused } {
-        if args.contains("--git-common-dir") { return "/repo/.git" }
-        "/repo/.git/worktrees/task"
+layer Docker.Untrusted: Docker {
+    fn list_project(kind: str, id: str) -> Vec<str> {
+        if kind == "volume" { return ["shared", "foreign", "replaced", "missing", "valid"] }
+        []
+    }
+    fn lookup(kind: str, reference: str) -> Resource fails { Refused } {
+        if reference == "missing" { fail Refused { reason: "gone" } }
+        let project = if reference == "shared" { "" } else if reference == "foreign" { "another" } else { "wt-test" }
+        let name = if reference == "replaced" { "other" } else { reference.clone() }
+        Resource { kind: kind.clone(), id: name.clone(), name, project, created: "today", engine: "test" }
     }
 }
 
-fn registration_fixture() -> str needs { std.sys.Fs } fails { Refused, std.sys.IoError } {
-    let tree = "/home/.worktree/org/repo/task"
-    let state = "/home/.worktree-state/org/repo/task"
-    let dir = "/repo/.git/worktrees/task"
-    std.sys.Fs.make_dir_all(tree)?
-    std.sys.Fs.make_dir_all(state)?
-    std.sys.Fs.make_dir_all(dir)?
-    std.sys.write_text("$tree/.git", "gitdir: $dir")?
-    std.sys.write_text("$dir/gitdir", "$tree/.git")?
-    prepare_state(tree, state, dir)?
-    tree
-}
-
-test "컨테이너 이름과 ID로 재등록해도 전체 ID를 한 번만 기록한다" {
-    provide { std.sys.MemFs, Docker.Fixture, Git.RegisterFixture } {
-        let tree = registration_fixture()?
-        let first = register("/home", tree, kind: "container", reference: "db")?
-        assert !first.reused && first.resource.id.len() == 64
-        let second = register("/home", tree, kind: "container", reference: first.resource.id.clone())?
-        assert second.reused
-        let plan = inspect("/home", tree)
-        assert plan.recorded_containers == [first.resource.id.clone()]
+test "목록에 있더라도 실물 조회에서 라벨이나 식별자가 다르거나 사라진 볼륨은 제외한다" {
+    provide { Docker.Untrusted } {
+        let plan = sample()
+        discover(mut plan)
+        assert plan.compose_volumes == ["valid"]
+        assert plan.blockers.len() == 4
     }
 }
 
-test "볼륨 등록은 기존 컨테이너와 이전 형식의 필드를 보존한다" {
-    provide { std.sys.MemFs, Docker.Fixture, Git.RegisterFixture } {
-        let tree = registration_fixture()?
-        let state = "/home/.worktree-state/org/repo/task"
-        let id = resource_id(state, "task")
-        std.sys.write_text("$state/resources.json", "{\"resource_id\":\"$id\",\"legacy\":{\"container_id\":\"old\"}}")?
-        let _ = register("/home", tree, kind: "container", reference: "db")?
-        let volume = register("/home", tree, kind: "volume", reference: "data")?
-        assert volume.resource.name == "data"
-        let plan = inspect("/home", tree)
-        assert plan.recorded_containers.len() == 2 && plan.recorded_containers.contains("old")
-        assert plan.recorded_volumes == ["data"]
+layer Docker.Offline: Docker {
+    fn list_project(kind: str, id: str) -> Vec<str> fails { std.sys.IoError } {
+        fail std.sys.IoError { path: "docker", kind: .NotFound }
+    }
+    fn lookup(kind: str, reference: str) -> Resource fails { Refused } { fail Refused { reason: "offline" } }
+}
+
+test "Docker 조회 실패를 정리 대상이 없는 상태로 보고하지 않는다" {
+    provide { Docker.Offline } {
+        let plan = sample()
+        discover(mut plan)
+        assert plan.blockers.contains("containers-unavailable")
+        assert plan.blockers.contains("volumes-unavailable")
     }
 }
 
-test "Compose 라벨이 없거나 다른 작업을 가리키면 등록을 거부한다" {
-    provide { std.sys.MemFs, Docker.Fixture, Git.RegisterFixture } {
-        let tree = registration_fixture()?
-        for name in ["shared", "foreign"] {
-            let result = try { let _ = register("/home", tree, kind: "volume", reference: name.clone())?; false } catch {
-                Refused { reason } => reason == "project-mismatch",
-                _ => ?,
-            }
-            assert result
-        }
-        assert !std.sys.Fs.exists("/home/.worktree-state/org/repo/task/resources.json")?
-        assert !std.sys.Fs.exists("/repo/.git/worktree-task.lock")?
+test "남아 있는 기록과 현재 볼륨의 생성 시각이나 엔진이 다르면 정리를 차단한다" {
+    provide { Docker.Fixture } {
+        let plan = sample()
+        plan.resource_id = resource_id("/home/.worktree-state/org/repo/task", "task")
+        discover(mut plan)
+        let previous = Docker.lookup("volume", "data")?
+        previous.created = "yesterday"
+        compare_records(mut plan, [previous.clone()])
+        assert !plan.blockers.is_empty()
+        plan.blockers.clear()
+        previous.created = "2026-01-01T00:00:00Z"
+        previous.engine = "other"
+        compare_records(mut plan, [previous.clone()])
+        assert !plan.blockers.is_empty()
     }
 }
 
-test "같은 이름의 컨테이너가 교체되면 기존 등록을 덮어쓰지 않는다" {
-    provide { std.sys.MemFs, Docker.Fixture, Git.RegisterFixture } {
-        let tree = registration_fixture()?
-        let _ = register("/home", tree, kind: "container", reference: "db")?
-        let path = "/home/.worktree-state/org/repo/task/resources.json"
-        let before = read(path)
-        let result = try { let _ = register("/home", tree, kind: "container", reference: "replacement")?; false } catch {
-            Refused { reason } => reason == "resource-conflict",
-            _ => ?,
-        }
-        assert result && read(path) == before
-    }
-}
-
-test "같은 이름의 볼륨이라도 생성 시각이나 Docker 엔진이 달라지면 기존 기록을 유지한다" {
-    provide { std.sys.MemFs, Docker.Fixture, Git.RegisterFixture } {
-        let tree = registration_fixture()?
-        let path = "/home/.worktree-state/org/repo/task/resources.json"
-        let _ = register("/home", tree, kind: "volume", reference: "data")?
-        let original = read(path)
-        for before in [original.replace("2026-01-01", "2025-12-31"), original.replace("test", "another-engine")] {
-            std.sys.write_text(path, before)?
-            let reason = try { let _ = register("/home", tree, kind: "volume", reference: "data")?; "" } catch {
-                Refused { reason } => reason.clone(),
-                _ => ?,
-            }
-            assert reason == "resource-conflict" || reason == "docker-engine-changed"
-            assert read(path) == before
-        }
-    }
-}
-
-test "작업 트리 잠금이 이미 있으면 등록하지 않고 기존 잠금을 보존한다" {
-    provide { std.sys.MemFs, Docker.Fixture, Git.RegisterFixture } {
-        let tree = registration_fixture()?
-        let lock = "/repo/.git/worktree-task.lock"
-        std.sys.Fs.create_dir(lock)?
-        let refused = try { let _ = register("/home", tree, kind: "volume", reference: "data")?; false } catch {
-            Refused { reason } => reason == "worktree-lock-unavailable",
-            _ => ?,
-        }
-        assert refused && directory(lock)
-        assert !std.sys.Fs.exists("/home/.worktree-state/org/repo/task/resources.json")?
-    }
-}
-
-test "다른 작업의 기록이나 해석할 수 없는 기록은 변경하지 않는다" {
-    provide { std.sys.MemFs, Docker.Fixture, Git.RegisterFixture } {
-        let tree = registration_fixture()?
-        let path = "/home/.worktree-state/org/repo/task/resources.json"
-        for text in ["{", r#"{"resource_id":"foreign"}"#] {
-            std.sys.write_text(path, text)?
-            let refused = try { let _ = register("/home", tree, kind: "container", reference: "db")?; false } catch {
-                Refused { .. } => true,
-                _ => ?,
-            }
-            assert refused && read(path) == text
-        }
-    }
+test "기록에만 남은 컨테이너는 현재 작업의 리소스로 간주하지 않는다" {
+    let plan = sample()
+    plan.recorded_containers.push("old")
+    compare_records(mut plan, [])
+    assert !plan.blockers.is_empty() && plan.compose_containers.is_empty()
 }
