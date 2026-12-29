@@ -121,16 +121,36 @@ fn inspect(home: str, path: str) -> Plan needs { std.sys.Fs, std.sys.Process } {
     plan
 }
 
-pub fn main() needs { std.os.Libc } fails { std.sys.IoError } {
+fn usage() -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("Usage: mose (worktree|wt) create [root] [--json] | cleanup-plan <absolute-worktree-path>")
+    2
+}
+
+pub fn main() -> u8 fails { std.sys.IoError } {
     provide { std.sys.Host } {
         let args = std.os.args()
-        if args.len() != 3 || (args[0] != "worktree" && args[0] != "wt") || args[1] != "cleanup-plan" {
-            std.sys.Stdio.eprintln("usage: mose (worktree|wt) cleanup-plan <absolute-worktree-path>")
-            std.os.exit(2)
-            return
+        let n = args.len()
+        if n < 2 || (args[0] != "worktree" && args[0] != "wt") { return usage() }
+        let home = std.sys.Env.var("HOME") ?? ""
+        if args[1] == "cleanup-plan" && n == 3 {
+            let plan = inspect(home, args[2])
+            std.sys.Stdio.write_out("${std.json.encode(plan)}\n")?
+            return if plan.blockers.is_empty() { 0 } else { 1 }
         }
-        let plan = inspect(std.sys.Env.var("HOME") ?? "", args[2])
-        std.sys.Stdio.write_out("${std.json.encode(plan)}\n")?
-        if !plan.blockers.is_empty() { std.os.exit(1) }
+        if args[1] != "create" { return usage() }
+        let json = args[n-1] == "--json"
+        let count = if json { n-1 } else { n }
+        if count > 3 || (count == 3 && args[2].starts_with("-")) { return usage() }
+        let root = if count == 3 { args[2].clone() } else { "." }
+        let result = try { create(home, root)? } catch {
+            Refused { reason } => { std.sys.Stdio.eprintln(reason); return 1 },
+            std.sys.IoError { path, kind } => { std.sys.Stdio.eprintln("$path: $kind"); return 1 },
+        }
+        if json { std.sys.Stdio.write_out("${std.json.encode(result)}\n")? }
+        else {
+            std.sys.Stdio.write_out("Worktree: ${result.worktree}\nState: ${result.state}\nResource ID: ${result.resource_id}\n\n")?
+            std.sys.Stdio.write_out("- Work in Worktree. Scope private resources to Resource ID; keep shared resources separate.\n- State/runtime.env: local ports and secrets\n- State/task.md: task notes and PR link\n- State/data/: private data copies\n- State/vagrant/: VAGRANT_DOTFILE_PATH\n- State/resources.json: record resource_id, actual IDs, mounts and ports\n")?
+        }
+        0
     }
 }

@@ -10,6 +10,21 @@ blood build -o mose
 
 `wt` is an alias for `worktree` on every subcommand.
 
+## `wt create [repository-root] [--json]`
+
+```sh
+./mose wt create /absolute/path/to/repo --json
+./mose worktree create  # defaults to the current directory
+```
+
+Use only with trusted repositories: Git hooks and package install scripts can execute. Requires Git, an absolute `HOME`, and a repository root. With `origin`, fetches and fast-forwards the main checkout to `worktree.baseBranch` or the remote default branch. Without `origin`, uses the configured local base or current branch. Refuses dirty main checkouts, local-only base commits and concurrent preparation.
+
+Creates `work/<timestamp>-<nonce>` and a separate State directory with `.worktree.json`, `data/` and `vagrant/`. A root lockfile triggers Bun, pnpm or npm installation, in that order. Installation failure warns on stderr and leaves the worktree usable.
+
+Pass an existing linked checkout root to resume without fetching, switching branches or reinstalling. For unmanaged linked checkouts the State name includes a path hash; `cleanup-plan` only accepts managed paths. If State setup fails after Git creation, retry with the linked checkout path, not the main checkout.
+
+Default output includes usage guidance. `--json` returns `worktree`, `state`, `resource_id` and `reused`. Exit `0` for success, `1` for failure, `2` for usage errors.
+
 ## `worktree cleanup-plan <absolute-worktree-path>`
 
 Read-only resource inventory. **Never treat a successful exit or an empty list as permission to delete.** Review the evidence and get approval separately.
