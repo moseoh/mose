@@ -21,6 +21,15 @@ blood show --sig mose.create          # services and possible failures
 blood show --callers mose.prepare_state  # direct callers
 ```
 
+## Opt-in integration test with real Docker
+
+`make integration` creates two disposable Git worktrees in a temporary HOME, two real Compose containers and four volumes on the current **local** Docker engine. It requires Bash, jq, Git, Blood, Docker Compose and a locally available `alpine:latest`. Select a Unix-socket context with `docker context use` and leave `DOCKER_HOST` and `DOCKER_CONTEXT` unset. No ports, host mounts or image pulls are needed. This is separate from `make verify` and CI.
+
+1. Run `make integration` once. Save the printed run directory. Each setup starts a new pair of fixtures.
+2. Review `plan.json` there. Only A's worktree, State, container and private `_data` volume should be removed. A's `_shared` volume is also mounted by B; `_keep` is explicitly preserved.
+3. After approval, run `make integration-apply RUN='<run directory>' APPROVE='<reviewed token>'` within two hours while the probes are running. Use only the private run directory you just created: it contains the executable under test. The test checks that changing the keep list invalidates approval, applies the approved plan, and verifies B's data, shared data and the kept volume's creation time.
+4. Review the remaining test fixtures separately before cleanup. The test intentionally leaves B, its `_data` volume, A's `_keep` and `_shared` volumes, and the run directory for inspection. The probes stop after two hours; volumes persist. Keep the run directory until cleanup is complete. It contains both worktree paths (`a.json`, `b.json`), container IDs (`a.id`, `b.id`) and the Compose files.
+
 ## `wt create [repository-root] [--json]`
 
 ```sh
