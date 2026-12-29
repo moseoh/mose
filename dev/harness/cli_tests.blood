@@ -1,0 +1,53 @@
+namespace harness
+
+// The CLI and its real Git child operate only in an isolated HOME. Use the
+// compiled executable so flags, exit status and stdout are checked together.
+fn isolated(home: str, program: str, args: Vec<str>) -> std.sys.Output
+    needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command(program)
+    cmd.cwd = home.clone()
+    cmd.env = .Some(["HOME=$home", "PATH=/usr/bin:/bin", "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL=/dev/null"])
+    cmd.args = args.clone()
+    std.sys.Process.run_status(cmd)?
+}
+
+@derive(std.Json)
+struct Created { worktree: str, resource_id: str, reused: bool }
+@derive(std.Json)
+struct Inventory { resource_id: str, approval_required: bool, blockers: Vec<str> }
+
+test "두 명령은 별칭과 원래 이름 모두 텍스트와 파싱 가능한 JSON을 반환한다" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move tmp)?
+        let home = tmp.path()
+        let exe = "$home/mose"
+        let build = std.sys.command("blood")
+        build.cwd = "../.."
+        build.args = ["build", "-o", exe.clone()]
+        let _ = std.sys.Process.run(build)?
+        assert isolated(home, "git", ["init", "-b", "main", "repo"])?.status == .Code(0)
+        assert isolated(home, "git", ["-C", "repo", "-c", "user.name=test", "-c", "user.email=test@example.invalid", "commit", "--allow-empty", "-m", "init"])?.status == .Code(0)
+        let invalid = isolated(home, exe, ["wt", "cleanup-plan", "--json"])?
+        assert invalid.status == .Code(2) && invalid.stdout.is_empty() && invalid.stderr.contains("Usage:")
+        let first = isolated(home, exe, ["wt", "create", "$home/repo", "--json"])?
+        assert first.status == .Code(0)
+        let created = std.json.decode<Created>(first.stdout)?
+        assert !created.reused && !created.resource_id.is_empty()
+        for alias in ["wt", "worktree"] {
+            for action in ["create", "cleanup-plan"] {
+                let text = isolated(home, exe, [alias.clone(), action.clone(), created.worktree.clone()])?
+                assert text.status == .Code(0) && text.stdout.starts_with("Worktree: ")
+                let json = isolated(home, exe, [alias.clone(), action.clone(), created.worktree.clone(), "--json"])?
+                assert json.status == .Code(0)
+                if action == "create" {
+                    let resumed = std.json.decode<Created>(json.stdout)?
+                    assert resumed.reused && resumed.resource_id == created.resource_id
+                } else {
+                    let plan = std.json.decode<Inventory>(json.stdout)?
+                    assert plan.resource_id == created.resource_id && plan.approval_required && plan.blockers.is_empty()
+                }
+            }
+        }
+    }
+}

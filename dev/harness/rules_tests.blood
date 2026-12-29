@@ -1,0 +1,44 @@
+namespace harness
+
+fn symbol(name: str, sig: str) -> Symbol {
+    Symbol { name: name.clone(), sig: sig.clone(), file: "example.blood", kind: "fn" }
+}
+
+test "영어로만 쓴 명세와 중복된 한글 명세는 각각 위반으로 보고한다" {
+    let errors: Vec<str> = []
+    let title = "mose.등록된 작업을 반환한다"
+    check_names([symbol("mose.works", ""), symbol(title, ""), symbol(title, "")], mut errors)
+    assert errors.len() == 2
+    assert errors[0].starts_with("SPEC002")
+    assert errors[1].starts_with("SPEC003")
+}
+
+test "명령 진입 함수는 간접 테스트만으로 통과하지 않는다" {
+    let errors: Vec<str> = []
+    let item = symbol("mose.create", "")
+    check_reach(item, [Choice { name: "간접", depth: 2 }], mut errors)
+    assert errors.len() == 1 && errors[0].starts_with("SPEC001")
+    check_reach(item, [Choice { name: "직접", depth: 1 }], mut errors)
+    assert errors.len() == 1
+}
+
+test "보조 함수는 간접 테스트를 허용하지만 관련 테스트가 없으면 실패한다" {
+    let errors: Vec<str> = []
+    let item = symbol("mose.helper", "")
+    check_reach(item, [Choice { name: "상위 명세", depth: 3 }], mut errors)
+    assert errors.is_empty()
+    check_reach(item, [], mut errors)
+    assert errors.len() == 1
+}
+
+test "업무 함수는 서비스 구현 레이어와 달리 프로세스와 표준 출력을 직접 요구할 수 없다" {
+    let errors: Vec<str> = []
+    let item = symbol("mose.create", "needs { std.sys.Process, std.sys.Stdio }")
+    check_effects(item, mut errors)
+    assert errors.len() == 2
+    assert errors[0].starts_with("ARCH001") && errors[1].starts_with("ARCH002")
+    let adapter = symbol("mose.Git.Cli", "needs { std.sys.Process }")
+    adapter.kind = "layer"
+    check_effects(adapter, mut errors)
+    assert errors.len() == 2
+}

@@ -12,6 +12,8 @@ blood build -o mose
 
 ## Inspect the executable specification
 
+Run `make spec` to read the Korean behavior specifications and `make verify` for the same checks as CI. The [development harness](dev/harness/README.md) is a separate Blood package, not part of the shipped binary.
+
 ```sh
 blood map --kind test                 # behaviors by file
 blood test --list mose.prepare_state  # tests reaching a function

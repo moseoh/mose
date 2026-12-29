@@ -1,0 +1,113 @@
+namespace harness
+
+// Read only the fields we use. A missing field or a failed query fails verification.
+@derive(std.Json)
+struct Symbol { name: str, file: str, kind: str, sig: str }
+@derive(std.Json)
+struct Index { sigs: Vec<Symbol>, skipped: u64 }
+@derive(std.Json)
+struct Choice { name: str, depth: u64 }
+@derive(std.Json)
+struct Refusal { why: str }
+@derive(std.Json)
+struct Listing { choices: Vec<Choice>, refusals: Vec<Refusal>, ok: bool, omitted: u64 }
+@derive(std.Json)
+struct Exclusion { name: str, why: str }
+@derive(std.Json)
+struct Plan { exclusions: Vec<Exclusion>, ok: bool, omitted: u64 }
+
+fn query(root: str, args: Vec<str>) -> std.sys.Output needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command("blood")
+    cmd.cwd = root.clone()
+    cmd.args = args.clone()
+    cmd.args.push("--json")
+    std.sys.Process.run_status(cmd)?
+}
+
+fn korean(title: str) -> bool {
+    for c in title.chars() { if c >= 44032 && c <= 55203 { return true } }
+    false
+}
+
+fn check_names(tests: Vec<Symbol>, mut errors: Vec<str>) {
+    let seen = Set.new<str>()
+    for item in tests {
+        let title = item.name.replace("mose.", "").trim()
+        if !korean(title) {
+            errors.push("SPEC002 ${item.file}: $title — 조건과 기대 결과를 한글로 작성하세요.")
+        }
+        if !seen.insert(title.clone()) {
+            errors.push("SPEC003 ${item.file}: $title — 다른 동작과 구분되는 명세를 작성하세요.")
+        }
+    }
+}
+
+fn check_effects(item: Symbol, mut errors: Vec<str>) {
+    let name = item.name.clone()
+    let adapter = item.kind == "layer" && (name == "mose.Git.Cli" || name == "mose.Docker.Cli" || name == "mose.DependencyInstaller.Local")
+    if item.sig.contains("std.sys.Process") && !adapter {
+        errors.push("ARCH001 ${item.file}: $name — 프로세스 실행을 외부 서비스의 구현 레이어로 옮기세요.")
+    }
+    if item.sig.contains("std.sys.Stdio") && name != "mose.main" && name != "mose.usage" && name != "mose.DependencyInstaller.Local" {
+        errors.push("ARCH002 ${item.file}: $name — 결과를 반환하고 CLI에서 출력하세요.")
+    }
+}
+
+fn check_reach(item: Symbol, choices: Vec<Choice>, mut errors: Vec<str>) {
+    let direct = item.name == "mose.create" || item.name == "mose.inspect"
+    for choice in choices { if !direct || choice.depth == 1 { return } }
+    let how = if direct { "이 함수를 직접 호출하는" } else { "이 함수에 도달하는" }
+    errors.push("SPEC001 ${item.file}: ${item.name} — $how 테스트를 추가하세요. blood test --list ${item.name}")
+}
+
+fn verify(root: str) -> u8 needs { std.sys.Stdio, std.sys.Process } fails { std.sys.IoError, std.json.Bad } {
+    let symbols = query(root, ["map", "--sig", "--all"])?
+    let specs = query(root, ["map", "--kind", "test", "--all"])?
+    if symbols.status != .Code(0) || specs.status != .Code(0) {
+        std.sys.Stdio.eprintln("HARNESS: blood map failed: ${symbols.stderr}${specs.stderr}")
+        return 2
+    }
+    let index = std.json.decode<Index>(symbols.stdout)?
+    let tests = std.json.decode<Vec<Symbol>>(specs.stdout)?
+    if index.skipped != 0 || index.sigs.is_empty() || tests.is_empty() {
+        std.sys.Stdio.eprintln("HARNESS: 함수 또는 명세 목록이 비었거나 일부 항목이 누락됐습니다.")
+        return 2
+    }
+    let errors: Vec<str> = []
+    check_names(tests, mut errors)
+    let suite = query(root, ["test", "--list"])?
+    let plan = std.json.decode<Plan>(suite.stdout)?
+    if suite.status != .Code(0) || !plan.ok || plan.omitted != 0 {
+        std.sys.Stdio.eprintln("HARNESS: 전체 테스트 조회 실패: ${suite.stderr}")
+        return 2
+    }
+    for skip in plan.exclusions {
+        errors.push("SPEC004 ${skip.name}: ${skip.why} — 제외된 명세를 현재 환경에서도 실행하도록 고치세요.")
+    }
+    let count: u64 = 0
+    for item in index.sigs {
+        check_effects(item, mut errors)
+        if item.kind != "fn" || item.name == "mose.main" || item.name == "mose.usage" { continue }
+        count = count + 1
+        let result = query(root, ["test", "--list", "--all-reaching", item.name.clone()])?
+        let listing = std.json.decode<Listing>(result.stdout)?
+        let missing = result.status == .Code(2) && listing.choices.is_empty() && listing.refusals.len() == 1 && listing.refusals[0].why == "no matching tests"
+        if !missing && (result.status != .Code(0) || !listing.ok || listing.omitted != 0 || !listing.refusals.is_empty()) {
+            std.sys.Stdio.eprintln("HARNESS: ${item.name} 관련 테스트 조회 실패: ${result.stderr}")
+            return 2
+        }
+        check_reach(item, listing.choices, mut errors)
+    }
+    for error in errors { std.sys.Stdio.eprintln(error) }
+    if !errors.is_empty() || count == 0 { return 1 }
+    std.sys.Stdio.write_out("하네스 통과: 함수 $count개, 명세 ${tests.len()}개\n")?
+    0
+}
+
+pub fn main() -> u8 fails { std.sys.IoError, std.json.Bad } {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        if args.len() != 1 { std.sys.Stdio.eprintln("usage: blood run -- <project-root>"); return 2 }
+        verify(args[0])?
+    }
+}

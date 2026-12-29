@@ -8,15 +8,25 @@ struct Created { worktree: str, state: str, resource_id: str, reused: bool }
 @derive(std.Json)
 struct Owner { worktree: str, gitDir: str }
 
-fn git(root: str, args: Vec<str>) -> str needs { std.sys.Process } fails { Refused } {
-    let cmd = std.sys.command("env")
-    cmd.args = ["GIT_TERMINAL_PROMPT=0", "git", "-C", root.clone()]
-    for arg in args { cmd.args.push(arg.clone()) }
-    let out = try { std.sys.Process.run(cmd)? } catch {
-        std.sys.Nonzero { output } => fail Refused { reason: "git ${args[0]} failed: ${output.stderr.trim()}" },
-        _ => fail Refused { reason: "Cannot run git ${args[0]}" },
+service Git {
+    fn run(root: str, args: Vec<str>) -> str fails { Refused };
+}
+
+layer Git.Cli: Git needs { std.sys.Process } {
+    fn run(root: str, args: Vec<str>) -> str fails { Refused } {
+        let cmd = std.sys.command("env")
+        cmd.args = ["GIT_TERMINAL_PROMPT=0", "git", "-C", root.clone()]
+        for arg in args { cmd.args.push(arg.clone()) }
+        let out = try { std.sys.Process.run(cmd)? } catch {
+            std.sys.Nonzero { output } => fail Refused { reason: "git ${args[0]} failed: ${output.stderr.trim()}" },
+            _ => fail Refused { reason: "Cannot run git ${args[0]}" },
+        }
+        out.stdout.trim()
     }
-    out.stdout.trim()
+}
+
+fn git(root: str, args: Vec<str>) -> str needs { Git } fails { Refused } {
+    Git.run(root, args)?
 }
 
 fn safe_name(raw: str) -> str fails { Refused } {
@@ -50,12 +60,12 @@ fn repo_key(root: str, remote: str) -> str fails { Refused } {
     "$owner/${safe_name(name)?}"
 }
 
-fn origin(root: str) -> str needs { std.sys.Process } fails { Refused } {
+fn origin(root: str) -> str needs { Git } fails { Refused } {
     if git(root, ["remote"])?.lines().contains("origin") { return git(root, ["remote", "get-url", "origin"])? }
     ""
 }
 
-fn sync_base(root: str, remote: bool) needs { std.sys.Process } fails { Refused } {
+fn sync_base(root: str, remote: bool) needs { Git } fails { Refused } {
     if remote { let _ = git(root, ["fetch", "origin"])? }
     let current = git(root, ["symbolic-ref", "--short", "HEAD"])?
     let base = git(root, ["config", "--default", "", "--get", "worktree.baseBranch"])?
@@ -131,24 +141,30 @@ fn prepare_state(tree: str, state: str, dir: str) needs { std.sys.Fs } fails { R
     ensure_dir("$state/vagrant")?
 }
 
-fn install(tree: str) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } {
-    for file in ["bun.lock", "bun.lockb", "pnpm-lock.yaml", "package-lock.json"] {
-        if !(std.sys.Fs.exists("$tree/$file") ?? false) { continue }
-        let program = if file == "package-lock.json" { "npm" } else if file == "pnpm-lock.yaml" { "pnpm" } else { "bun" }
-        let cmd = std.sys.command(program)
-        cmd.cwd = tree.clone()
-        cmd.stdout = .Null
-        cmd.args = if program == "npm" { ["ci"] } else { ["install", "--frozen-lockfile"] }
-        let _ = std.sys.Process.run(cmd) ?? {
-            std.sys.Stdio.eprintln("Dependency install failed ($program ${std.text.join(cmd.args, " ")}); retry in $tree")
+service DependencyInstaller {
+    fn install(tree: str);
+}
+
+layer DependencyInstaller.Local: DependencyInstaller needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    fn install(tree: str) {
+        for file in ["bun.lock", "bun.lockb", "pnpm-lock.yaml", "package-lock.json"] {
+            if !(std.sys.Fs.exists("$tree/$file") ?? false) { continue }
+            let program = if file == "package-lock.json" { "npm" } else if file == "pnpm-lock.yaml" { "pnpm" } else { "bun" }
+            let cmd = std.sys.command(program)
+            cmd.cwd = tree.clone()
+            cmd.stdout = .Null
+            cmd.args = if program == "npm" { ["ci"] } else { ["install", "--frozen-lockfile"] }
+            let _ = std.sys.Process.run(cmd) ?? {
+                std.sys.Stdio.eprintln("Dependency install failed ($program ${std.text.join(cmd.args, " ")}); retry in $tree")
+                return
+            }
             return
         }
-        return
     }
 }
 
 fn create(home: str, start: str) -> Created
-    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Stdio }
+    needs { std.sys.Fs, Git, DependencyInstaller, std.sys.Clock, std.sys.Random }
     fails { Refused, std.sys.IoError } {
     if !home.starts_with("/") { fail Refused { reason: "An absolute HOME is required" } }
     let root = std.sys.Fs.resolve(start)?
@@ -192,9 +208,13 @@ fn create(home: str, start: str) -> Created
         }
     }
     let state = "${parent_dir(home, "worktree-state", key)?}/$name"
-    errdefer { std.sys.Stdio.eprintln("State setup failed; retry with: mose wt create <worktree> ($tree)") }
-    let git_dir = git(tree, ["rev-parse", "--absolute-git-dir"])?
-    prepare_state(tree, state, git_dir)?
-    if !reused { install(tree) }
+    try {
+        let git_dir = git(tree, ["rev-parse", "--absolute-git-dir"])?
+        prepare_state(tree, state, git_dir)?
+    } catch {
+        Refused { reason } => fail Refused { reason: "$reason (worktree: $tree)" },
+        std.sys.IoError { path, kind } => fail Refused { reason: "$path: $kind (worktree: $tree)" },
+    }
+    if !reused { DependencyInstaller.install(tree) }
     Created { worktree: tree.clone(), state: state.clone(), resource_id: resource_id(state, name), reused }
 }
