@@ -1,0 +1,134 @@
+namespace mose
+
+@derive(std.Json)
+struct WorktreeRow {
+    repository: str, worktree: str, state: str, resource_id: str,
+    branch: str = "", status: str, containers: Option<u64>, volumes: Option<u64>,
+}
+
+@derive(std.Json)
+struct WorktreeList { worktrees: Vec<WorktreeRow> = [], warnings: Vec<str> = [] }
+
+// This is a label index, not permission to remove anything. Detailed identity
+// and usage checks belong to inspect and cleanup-plan, not a per-row subprocess.
+service ComposeIndex {
+    fn projects(kind: str) -> Vec<str> fails { Refused };
+}
+
+layer ComposeIndex.Cli: ComposeIndex needs { std.sys.Process } {
+    fn projects(kind: str) -> Vec<str> fails { Refused } {
+        let cmd = std.sys.command("docker")
+        cmd.args = [kind.clone(), "ls", "--filter", "label=com.docker.compose.project", "--format", r#"{{.Label "com.docker.compose.project"}}"#]
+        if kind == "container" { cmd.args.push("--all") }
+        cmd.timeout_ns = 5000000000
+        let out = std.sys.Process.run(cmd) ?? fail Refused { reason: "${kind}s-unavailable" }
+        out.stdout.lines()
+    }
+}
+
+fn counts(kind: str, mut warnings: Vec<str>) -> Option<Map<str, u64>> needs { ComposeIndex } {
+    let projects = ComposeIndex.projects(kind) ?? { warnings.push("${kind}s-unavailable"); return .None }
+    let totals = Map.new<str, u64>()
+    for project in projects {
+        if project.is_empty() { continue }
+        let n = totals.get(project) ?? 0
+        totals.insert(project.clone(), n + 1)
+    }
+    .Some(totals)
+}
+
+fn count_for(totals: Option<Map<str, u64>>, project: str) -> Option<u64> {
+    let .Some(index) = totals else { return .None }
+    .Some(index.get(project) ?? 0)
+}
+
+// Traverse only owner/repo/task. Never follow directory symlinks or walk a checkout.
+fn scan_root(home: str, root: str) -> Set<str> needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
+    let keys = Set.new<str>()
+    if !std.sys.Fs.exists(root)? { return keys }
+    if !directory(root) { fail Refused { reason: "Not a directory or symlinked root: $root" } }
+    for owner in std.sys.Fs.list(root)? {
+        if owner.kind != .Dir { continue }
+        for repo in std.sys.Fs.list("$root/${owner.name}")? {
+            if repo.kind != .Dir { continue }
+            let prefix = "${owner.name}/${repo.name}"
+            for task in std.sys.Fs.list("$root/$prefix")? {
+                if task.kind != .Dir { continue }
+                let key = "$prefix/${task.name}"
+                if managed(home, "$home/.worktree/$key") { let _ = keys.insert(key.clone()) }
+            }
+        }
+    }
+    keys
+}
+
+fn head_info(head: str) -> (str, str) {
+    let prefix = "ref: refs/heads/"
+    if head.starts_with(prefix) && head.len() > prefix.len() {
+        for i in prefix.len()..head.len() {
+            if head.byte(i) <= 32 || head.byte(i) == 127 { return ("unverified", "") }
+        }
+        return ("paired", head[prefix.len()..head.len()].clone())
+    }
+    if head.len() == 40 || head.len() == 64 {
+        for i in 0..head.len() {
+            if !std.text.is_ascii_hexdigit(head.byte(i)) { return ("unverified", "") }
+        }
+        return ("detached", "")
+    }
+    ("unverified", "")
+}
+
+fn list_worktrees(home: str) -> WorktreeList needs { std.sys.Fs, ComposeIndex } fails { std.sys.IoError, Refused } {
+    if !home.starts_with("/") { fail Refused { reason: "An absolute HOME is required" } }
+    let trees = scan_root(home, "$home/.worktree")?
+    let states = scan_root(home, "$home/.worktree-state")?
+    let keys: Vec<str> = []
+    for key in trees.items_view() { keys.push(key.clone()) }
+    for key in states.items_view() { if !trees.contains(key) { keys.push(key.clone()) } }
+    keys.sort()
+    let report = WorktreeList {}
+    if keys.is_empty() { return report }
+    let containers = counts("container", mut report.warnings)
+    let volumes = counts("volume", mut report.warnings)
+    for key in keys {
+        let parts = key.split("/")
+        let tree = "$home/.worktree/$key"
+        let state = "$home/.worktree-state/$key"
+        let id = resource_id(state, parts[2])
+        let (status, branch) = if !trees.contains(key) { ("state-only", "") }
+            else if !states.contains(key) { ("worktree-only", "") }
+            else {
+                let dir = owned_git_dir(tree, state)
+                if dir.is_empty() { ("unverified", "") } else { head_info(read("$dir/HEAD").trim()) }
+            }
+        report.worktrees.push(WorktreeRow {
+            repository: "${parts[0]}/${parts[1]}", worktree: tree.clone(), state: state.clone(),
+            resource_id: id.clone(), branch, status, containers: count_for(containers, id), volumes: count_for(volumes, id),
+        })
+    }
+    report
+}
+
+fn tally(n: Option<u64>) -> str {
+    let .Some(value) = n else { return "?" }
+    "$value"
+}
+
+fn render_list(report: WorktreeList, json: bool) -> str {
+    if json { return std.json.encode(report) }
+    if report.worktrees.is_empty() { return "No managed worktrees or State directories." }
+    let text = "STATUS         CTR  VOL  WORKTREE (relative to ~/.worktree)  [BRANCH]"
+    for row in report.worktrees {
+        let status = row.status.clone()
+        let ctr = tally(row.containers)
+        let vol = tally(row.volumes)
+        let name = std.path.file_name(row.worktree) ?? "?"
+        text.push("\n$status${std.text.repeat(" ", 15-std.num.min(15, status.len()))}")
+        text.push("$ctr${std.text.repeat(" ", 5-std.num.min(4, ctr.len()))}$vol${std.text.repeat(" ", 5-std.num.min(4, vol.len()))}")
+        text.push("${row.repository}/$name")
+        if !row.branch.is_empty() { text.push("  [${row.branch}]") }
+    }
+    for warning in report.warnings { text.push("\nWarning: $warning") }
+    text
+}
