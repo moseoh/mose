@@ -12,24 +12,46 @@ fn isolated(home: str, program: str, args: Vec<str>) -> std.sys.Output
 }
 
 @derive(std.Json)
-struct Created { worktree: str, resource_id: str, reused: bool }
+struct Created { worktree: str, state: str, resource_id: str, reused: bool }
 @derive(std.Json)
-struct Inventory { resource_id: str, approval_required: bool, blockers: Vec<str>, compose_volumes: Vec<str>, review: Vec<str> }
+struct Inventory { resource_id: str, approval_required: bool, blockers: Vec<str>, compose_volumes: Vec<str>, approval: str, remove_volumes: Vec<str>, keep_volumes: Vec<str> }
 
-fn docker_fixture(home: str, project: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+fn docker_fixture(home: str, project: str, tree: str) needs { std.sys.Fs } fails { std.sys.IoError } {
     std.sys.Fs.make_dir_all("$home/bin")?
     let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str("$home/bin/docker"), .CreateNew, 448u32)?
     defer std.sys.Fs.close(move fd)?
     let script = r#"#!/bin/sh
+id=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
 case "$1 $2" in
   'info --format') echo test-engine ;;
-  'volume inspect') echo '{"kind":"volume","name":"data","id":"data","created":"2026-01-01T00:00:00Z","project":"PROJECT"}' ;;
-  'volume ls') test "$5" = 'label=com.docker.compose.project=PROJECT' || exit 2; echo data ;;
-  'container ls') test "$5" = 'label=com.docker.compose.project=PROJECT' && test "$6" = --all && test "$7" = --no-trunc ;;
+  'volume inspect')
+    case "$4" in
+      *compose.volume*) echo "${6#PROJECT_}" ;;
+      *) printf '{"kind":"volume","name":"%s","id":"%s","created":"today","project":"PROJECT"}\n' "$6" "$6" ;;
+    esac ;;
+  'volume ls')
+    if test -f empty; then exit 0; fi
+    test "$5" = 'label=com.docker.compose.project=PROJECT' || exit 2
+    if ! test -f removed; then echo PROJECT_data; fi
+    echo PROJECT_keep; echo PROJECT_shared; echo fixed ;;
+  'container ls')
+    if test -f empty; then exit 0; fi
+    if test "$3" = --all; then echo outside
+    else test "$5" = 'label=com.docker.compose.project=PROJECT' && test "$6" = --all && test "$7" = --no-trunc || exit 2; fi
+    if ! test -f gone; then echo "$id"; fi ;;
+  'container inspect')
+    case "$4" in
+      *Mounts*) echo '[{"Type":"volume","Name":"PROJECT_shared"}]' ;;
+      *working_dir*) echo 'WORKTREE' ;;
+      *) printf '{"kind":"container","name":"/db","id":"%s","created":"today","project":"PROJECT"}\n' "$id" ;;
+    esac ;;
+  'container stop') test "$3" = -- && test "$4" = "$id" && touch stopped ;;
+  'container rm') test -f stopped && test "$3" = -- && test "$4" = "$id" && touch gone ;;
+  'volume rm') test -f allow && test -f gone && test "$3" = -- && test "$4" = PROJECT_data && touch removed ;;
   *) exit 1 ;;
 esac
 "#
-    std.sys.Fs.write_all(fd, script.replace("PROJECT", project))?
+    std.sys.Fs.write_all(fd, script.replace("PROJECT", project).replace("WORKTREE", tree))?
 }
 
 test "두 별칭에서 수동 등록 없이 작업 트리와 Compose 리소스를 텍스트와 JSON으로 조회한다" {
@@ -50,7 +72,10 @@ test "두 별칭에서 수동 등록 없이 작업 트리와 Compose 리소스�
         assert first.status == .Code(0)
         let created = std.json.decode<Created>(first.stdout)?
         assert !created.reused && !created.resource_id.is_empty()
-        docker_fixture(home, created.resource_id)?
+        docker_fixture(home, created.resource_id, created.worktree)?
+        let data = "${created.resource_id}_data"
+        let keep = "${created.resource_id}_keep"
+        let shared = "${created.resource_id}_shared"
         let removed = isolated(home, exe, ["resource", "register", created.worktree.clone(), "volume", "data"])?
         assert removed.status == .Code(2)
         for alias in ["wt", "worktree"] {
@@ -64,12 +89,45 @@ test "두 별칭에서 수동 등록 없이 작업 트리와 Compose 리소스�
                     assert resumed.reused && resumed.resource_id == created.resource_id
                 } else {
                     let plan = std.json.decode<Inventory>(json.stdout)?
-                    assert plan.compose_volumes == ["data"]
-                    assert text.stdout.contains("Compose volume: data")
-                    assert plan.review.contains("preserve-volume-data") == (action == "cleanup-plan")
+                    assert plan.compose_volumes.contains(data) && text.stdout.contains("Compose volume: $data")
+                    if action == "cleanup-plan" {
+                        assert plan.remove_volumes == [data.clone(), keep.clone()]
+                        assert plan.keep_volumes.contains(shared) && plan.keep_volumes.contains("fixed")
+                        assert !plan.approval.is_empty()
+                    } else { assert plan.approval.is_empty() }
                     assert plan.resource_id == created.resource_id && plan.approval_required && plan.blockers.is_empty()
                 }
             }
         }
+        let tree = created.worktree.clone()
+        let typo = isolated(home, exe, ["wt", "cleanup-plan", tree.clone(), "--keep-volume", "unknown", "--json"])?
+        assert typo.status == .Code(1) && std.json.decode<Inventory>(typo.stdout)?.approval.is_empty()
+        let preview = isolated(home, exe, ["wt", "cleanup-plan", tree.clone(), "--keep-volume", keep.clone(), "--json"])?
+        let plan = std.json.decode<Inventory>(preview.stdout)?
+        assert plan.remove_volumes == [data.clone()] && plan.keep_volumes.contains(keep)
+        let no_token = isolated(home, exe, ["wt", "delete", tree.clone()])?
+        assert no_token.status == .Code(2)
+        let wrong = isolated(home, exe, ["wt", "delete", tree.clone(), "--approve", plan.approval.clone()])?
+        assert wrong.status == .Code(1) && !std.sys.Fs.exists("$home/stopped")?
+        let failed = isolated(home, exe, ["wt", "delete", tree.clone(), "--keep-volume", keep.clone(), "--approve", plan.approval.clone()])?
+        assert failed.status == .Code(1) && std.sys.Fs.exists("$home/gone")?
+        assert std.sys.Fs.exists(tree)? && std.sys.Fs.exists(created.state)?
+        std.sys.write_text("$home/allow", "yes")?
+        let retry = isolated(home, exe, ["wt", "cleanup-plan", tree.clone(), "--keep-volume", keep.clone(), "--json"])?
+        let current = std.json.decode<Inventory>(retry.stdout)?
+        assert current.approval != plan.approval
+        let deleted = isolated(home, exe, ["worktree", "delete", tree.clone(), "--keep-volume", keep.clone(), "--approve", current.approval.clone(), "--json"])?
+        assert deleted.status == .Code(0) && std.sys.Fs.exists("$home/removed")?
+        assert std.json.Value.parse(deleted.stdout)?.get("kept_volumes")?.len() == 3
+        assert !std.sys.Fs.exists(tree)? && !std.sys.Fs.exists(created.state)?
+        let another = isolated(home, exe, ["wt", "create", "$home/repo", "--json"])?
+        let second = std.json.decode<Created>(another.stdout)?
+        let second_plan = isolated(home, exe, ["wt", "cleanup-plan", second.worktree.clone(), "--json"])?
+        assert second_plan.status == .Code(1) && std.json.decode<Inventory>(second_plan.stdout)?.approval.is_empty()
+        std.sys.write_text("$home/empty", "yes")?
+        let clean = isolated(home, exe, ["wt", "cleanup-plan", second.worktree.clone(), "--json"])?
+        let token = std.json.decode<Inventory>(clean.stdout)?.approval
+        let final = isolated(home, exe, ["wt", "delete", second.worktree.clone(), "--approve", token.clone()])?
+        assert final.status == .Code(0) && final.stdout.contains("Deleted worktree:")
     }
 }

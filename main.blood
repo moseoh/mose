@@ -13,6 +13,15 @@ struct Plan {
     review: Vec<str> = [],
     blockers: Vec<str> = [],
     approval_required: bool = true,
+    approval: str = "",
+    head: str = "",
+    common_dir: str = "",
+    state_files: Vec<str> = [],
+    generated: Vec<str> = [],
+    state_version: str = "",
+    remove_containers: Vec<str> = [],
+    remove_volumes: Vec<str> = [],
+    keep_volumes: Vec<str> = [],
 }
 
 fn managed(home: str, path: str) -> bool {
@@ -164,17 +173,26 @@ fn render_plan(plan: Plan, json: bool) -> str {
     }
     for item in plan.review { text.push("Review: $item\n") }
     for item in plan.blockers { text.push("Blocker: $item\n") }
+    if !plan.approval.is_empty() {
+        text.push("Remove worktree and State (keep Git branch): ${plan.worktree}, ${plan.state}\n")
+        for path in plan.generated { text.push("Remove generated path: $path\n") }
+        for file in plan.state_files { text.push("Remove State file: $file\n") }
+        for id in plan.remove_containers { text.push("Stop and remove container: $id\n") }
+        for name in plan.remove_volumes { text.push("Delete volume and data: $name\n") }
+        for name in plan.keep_volumes { text.push("Keep volume: $name\n") }
+        text.push("Approval: ${plan.approval}\n")
+    }
     text.push("Read-only inventory. Verify ownership and obtain approval before cleanup.")
     text
 }
 
 fn usage() -> u8 needs { std.sys.Stdio } {
-    std.sys.Stdio.eprintln("Usage: mose (worktree|wt) create [root] [--json] | (inspect|cleanup-plan) <absolute-worktree-path> [--json]")
+    std.sys.Stdio.eprintln("Usage: mose (worktree|wt) create [root] | inspect <path> | cleanup-plan <path> [--keep-volume NAME] | delete <path> --approve TOKEN [--keep-volume NAME] (append --json)")
     2
 }
 
 pub fn main() -> u8 fails { std.sys.IoError } {
-    provide { std.sys.Host, Git.Cli, Docker.Cli, DependencyInstaller.Local } {
+    provide { std.sys.Host, Git.Cli, Docker.Cli, Cleanup.Cli, DependencyInstaller.Local } {
         let args = std.os.args()
         let n = args.len()
         if n < 2 { return usage() }
@@ -182,9 +200,36 @@ pub fn main() -> u8 fails { std.sys.IoError } {
         let json = args[n-1] == "--json"
         let count = if json { n-1 } else { n }
         if args[0] != "worktree" && args[0] != "wt" { return usage() }
-        if count > 3 || (count == 3 && args[2].starts_with("-")) { return usage() }
-        if (args[1] == "inspect" || args[1] == "cleanup-plan") && count == 3 {
-            let plan = if args[1] == "inspect" { inspect(home, args[2]) } else { cleanup_plan(home, args[2]) }
+        if count >= 3 && args[2].starts_with("-") { return usage() }
+        if args[1] == "cleanup-plan" || args[1] == "delete" {
+            if count < 3 || (count - 3) % 2 != 0 { return usage() }
+            let keep: Vec<str> = []
+            let approval = ""
+            for i in 0..((count-3)/2) {
+                let key = args[3+2*i].clone()
+                let value = args[4+2*i].clone()
+                if value.is_empty() || value.starts_with("-") { return usage() }
+                if key == "--keep-volume" && !keep.contains(value) { keep.push(value.clone()) }
+                else if key == "--approve" && args[1] == "delete" && approval.is_empty() { approval = value.clone() }
+                else { return usage() }
+            }
+            if args[1] == "cleanup-plan" {
+                let plan = cleanup_plan(home, args[2], keep)
+                std.sys.Stdio.write_out("${render_plan(plan, json)}\n")?
+                return if plan.blockers.is_empty() { 0 } else { 1 }
+            }
+            if approval.is_empty() { return usage() }
+            let result = try { delete_worktree(home, args[2], keep, approval)? } catch {
+                Refused { reason } => { std.sys.Stdio.eprintln(reason); return 1 },
+                std.sys.IoError { path, kind } => { std.sys.Stdio.eprintln("$path: $kind"); return 1 },
+            }
+            if json { std.sys.Stdio.write_out("${std.json.encode(result)}\n")? }
+            else { std.sys.Stdio.write_out("Deleted worktree: ${result.worktree}\nDeleted State: ${result.state}\nKept volumes: ${std.text.join(result.kept_volumes, ", ")}\n")? }
+            return 0
+        }
+        if count > 3 { return usage() }
+        if args[1] == "inspect" && count == 3 {
+            let plan = inspect(home, args[2])
             std.sys.Stdio.write_out("${render_plan(plan, json)}\n")?
             return if plan.blockers.is_empty() { 0 } else { 1 }
         }
