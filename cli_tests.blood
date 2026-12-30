@@ -1,0 +1,167 @@
+namespace mose
+
+fn shown(line: str) -> str {
+    match parse_cli(line.split(" ")) { .Show { text } => text.clone(), _ => "" }
+}
+
+fn rejected(line: str) -> str {
+    match parse_cli(line.split(" ")) { .Reject { message } => message.clone(), _ => "" }
+}
+
+fn accepted(line: str) -> Call {
+    match parse_cli(line.split(" ")) {
+        .Run { call } => Call { command: call.command.clone(), arguments: call.arguments.clone(), options: call.options.clone(), json: call.json },
+        _ => Call { command: "" },
+    }
+}
+
+fn named(items: std.json.Value, name: str) -> std.json.Value fails { std.NotFound } {
+    for i in 0..items.len() { if field(items.at(i)?, "name") == name { return items.at(i)? } }
+    std.json.Value.Null
+}
+
+test "모든 단계의 도움말은 사용법과 예시와 JSON 옵션을 보여준다" {
+    for command in ["", "update ", "wt ", "wt list ", "wt create ", "wt inspect ", "wt cleanup-plan ", "wt delete "] {
+        let text = shown("$command--help")
+        assert text.contains("Usage: mose ${command.trim()}".trim())
+        assert text.contains("Examples:") && text.contains("--json")
+    }
+}
+
+test "도움말 JSON은 명령의 인자와 옵션과 승인 여부를 구조화해서 반환한다" {
+    let spec = std.json.Value.parse(shown("wt delete --help --json"))?
+    assert spec.get("command")?.as_str() == .Some("mose wt delete")
+    assert spec.get("requires_approval")?.as_bool() == .Some(true)
+    for key in ["description", "usage", "safety"] { assert !(spec.get(key)?.as_str() ?? "").is_empty() }
+    let path = spec.get("arguments")?.at(0)?
+    assert path.get("name")?.as_str() == .Some("path") && path.get("type")?.as_str() == .Some("path")
+    assert path.get("required")?.as_bool() == .Some(true)
+    let approve = named(spec.get("options")?, "--approve")?
+    assert approve.get("required")?.as_bool() == .Some(true)
+    assert approve.get("repeatable")?.as_bool() == .Some(false) && approve.get("type")?.as_str() == .Some("string")
+    let keep = named(spec.get("options")?, "--keep-volume")?
+    assert keep.get("repeatable")?.as_bool() == .Some(true)
+    assert spec.get("examples")?.len() > 0 && spec.get("subcommands")?.len() == 0
+}
+
+test "worktree 별칭의 도움말은 wt의 정규 명령으로 안내한다" {
+    let text = shown("worktree list --help")
+    assert text.contains("Usage: mose wt list") && text.contains("mose worktree list")
+}
+
+test "상위 도움말은 별칭과 다음 단계의 도움말을 안내하고 하위 옵션은 펼치지 않는다" {
+    let root = shown("-h")
+    assert root.contains("worktree") && root.contains("mose <command> --help")
+    assert shown("wt -h").contains("mose wt <command> --help")
+    assert !root.contains("--approve") && !shown("wt -h").contains("--keep-volume")
+}
+
+test "명세의 모든 실행 예시는 실제 문법으로 해석된다" {
+    let all = std.json.Value.parse(shown("--help-all --json"))?.get("commands")?
+    for i in 0..all.len() {
+        let spec = all.at(i)?
+        let examples = spec.get("examples")?
+        assert examples.len() > 0
+        for j in 0..examples.len() {
+            let example = examples.at(j)?.as_str() ?? ""
+            assert example.starts_with("mose ")
+            assert rejected(example[5..example.len()]).is_empty()
+        }
+    }
+}
+
+test "삭제 도움말은 승인 절차와 같은 보존 볼륨 목록을 요구한다" {
+    for line in ["wt delete --help", "wt cleanup-plan --help"] {
+        let text = shown(line)
+        assert text.contains("approval") && text.contains("repeatable") && text.contains("same --keep-volume list")
+    }
+    assert shown("wt delete --help").contains("Requires approval: yes")
+    assert !shown("wt cleanup-plan --help").contains("Requires approval: yes")
+}
+
+test "도움말 요청은 인자가 있어도 명령을 실행하지 않는다" {
+    for line in ["wt delete /tree --approve T --help", "wt delete /tree --approve T -h --json", "wt create --help", "update --version --help"] {
+        assert !shown(line).is_empty() && accepted(line).command.is_empty()
+    }
+    assert accepted("wt delete /tree --approve T").command == "mose wt delete"
+}
+
+test "버전은 짧은 옵션과 긴 옵션에서 텍스트와 JSON으로 반환한다" {
+    for flag in ["-v", "--version"] {
+        assert shown(flag) == "mose ${version()}"
+        assert shown("$flag --json") == "{\"version\":\"${version()}\"}"
+    }
+}
+
+test "잘못된 상위 명령은 올바른 전체 명령을 제안한다" {
+    let error = rejected("list")
+    assert error.contains("Unknown command: mose list") && error.contains("Did you mean: mose wt list")
+    assert !error.contains("Commands:") && error.contains("mose --help")
+    assert rejected("wt update").contains("Did you mean: mose update")
+    assert rejected("wt cleanup /tree").contains("Did you mean: mose wt cleanup-plan")
+    assert rejected("list --help").contains("Did you mean: mose wt list")
+    assert !rejected("resource register").contains("Did you mean")
+}
+
+test "하위 명령이 빠지면 실행 대신 해당 단계의 도움말을 안내한다" {
+    match parse_cli([]) { .Reject { message } => { assert message.contains("Usage: mose") }, _ => { assert false } }
+    assert rejected("--json").contains("Usage: mose")
+    for line in ["wt", "worktree --json"] {
+        let error = rejected(line)
+        assert error.contains("Usage: mose wt") && error.contains("cleanup-plan")
+    }
+}
+
+test "마지막이 아닌 JSON과 도움말 옵션은 위치 교정과 함께 거부한다" {
+    for line in ["--json wt list", "wt list --json --json", "wt create --json /repo", "wt delete -h /tree", "--help wt"] {
+        assert rejected(line).contains("must come last")
+    }
+}
+
+test "읽기와 생성 명령은 정해진 인자만 받고 나머지를 거부한다" {
+    let list = accepted("worktree list --json")
+    assert list.command == "mose wt list" && list.json && list.arguments.is_empty()
+    assert accepted("wt create").arguments == ["."] && !accepted("wt create").json
+    assert accepted("wt create /repo --json").arguments == ["/repo"]
+    assert accepted("wt inspect /tree").arguments == ["/tree"]
+    for line in ["wt list extra", "wt list --all", "wt create /a /b", "wt create --force", "wt inspect", "wt inspect /a /b", "wt inspect -x", "wt inspect /a --keep-volume db", "wt cleanup-plan", "wt cleanup-plan --keep-volume db /a", "wt cleanup-plan /a --approve T"] {
+        assert rejected(line).contains("Usage: mose wt ")
+    }
+}
+
+test "이름 안에 공백이 있는 인자는 여러 단계의 명령으로 해석하지 않는다" {
+    for joined in ["wt list", "worktree list", ""] {
+        match parse_cli([joined.clone()]) { .Reject { message } => { assert message.contains("Unknown command") }, _ => { assert false } }
+    }
+}
+
+test "보존 볼륨은 여러 번 받고 순서를 유지하지만 빈 값과 중복은 거부한다" {
+    for action in ["wt cleanup-plan /tree", "wt delete /tree --approve T"] {
+        assert accepted("$action --keep-volume db --keep-volume cache").values("--keep-volume") == ["db", "cache"]
+        for bad in ["--keep-volume", "--keep-volume ", "--keep-volume --json", "--keep-volume db --keep-volume db", "--keep-volume -x"] {
+            assert !rejected("$action $bad").is_empty()
+        }
+    }
+}
+
+test "삭제는 승인값 하나를 요구하고 없으면 계획과 승인 절차를 안내한다" {
+    let call = accepted("worktree delete /tree --keep-volume db --approve T --json")
+    assert call.command == "mose wt delete" && call.arguments == ["/tree"] && call.json
+    assert call.values("--approve") == ["T"] && call.values("--keep-volume") == ["db"]
+    for line in ["wt delete /tree", "wt delete /tree --keep-volume db", "wt delete /tree --approve --json"] {
+        let error = rejected(line)
+        assert error.contains("--approve") && error.contains("wt cleanup-plan")
+    }
+    for line in ["wt delete", "wt delete --approve T", "wt delete /tree --approve A --approve B", "wt delete /tree --approve -x", "wt delete /tree --approve T --force", "wt delete /tree /other --approve T"] {
+        assert !rejected(line).is_empty()
+    }
+}
+
+test "업데이트는 확인과 안정 버전 지정 중 하나만 받는다" {
+    assert accepted("update --json").command == "mose update" && accepted("update").options.is_empty()
+    assert accepted("update --check").values("--check").len() == 1
+    assert accepted("update --version 0.1.0").values("--version") == ["0.1.0"]
+    for line in ["update extra", "update --check --check", "update --check --version 0.1.0", "update --version 0.1.0 --check", "update --version", "update --version ../bad", "update --version v1.0.0", "update -v"] {
+        assert rejected(line).contains("Usage: mose update")
+    }
+}

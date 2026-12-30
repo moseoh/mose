@@ -191,51 +191,30 @@ fn render_plan(plan: Plan, json: bool) -> str {
     text
 }
 
-fn help_text() -> str {
-    r#"Usage: mose <command> [--json]
-  --version | --help
-  update [--check | --version X.Y.Z]   Check or replace this executable
-  wt list                              List worktrees across repositories
-  wt create [root]                     Create or re-enter a worktree
-  wt inspect <path>                    Inspect ownership and resources
-  wt cleanup-plan <path> [--keep-volume NAME]...
-  wt delete <path> --approve TOKEN [--keep-volume NAME]...
-Use wt or worktree. Review the plan and obtain approval before delete."#
-}
-
-fn usage() -> u8 needs { std.sys.Stdio } {
-    std.sys.Stdio.eprintln(help_text())
+fn usage(message: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(message)
     2
 }
 
 pub fn main() -> u8 fails { std.sys.IoError } {
     provide { std.sys.Host, Releases.GitHub, Git.Cli, Docker.Cli, ComposeIndex.Cli, Cleanup.Cli, DependencyInstaller.Local } {
-        let args = std.os.args()
-        let n = args.len()
-        if n == 0 { return usage() }
-        let home = std.sys.Env.var("HOME") ?? ""
-        let json = args[n-1] == "--json"
-        let count = if json { n-1 } else { n }
-        if count == 1 && (args[0] == "--help" || args[0] == "--version") {
-            let text = if args[0] == "--version" {
-                if json { "{\"version\":\"${version()}\"}" } else { "mose ${version()}" }
-            } else if json { "{\"help\":${std.json.encode(help_text())}}" } else { help_text() }
-            std.sys.Stdio.write_out("$text\n")?
-            return 0
+        let call = match parse_cli(std.os.args()) {
+            .Show { text } => { std.sys.Stdio.write_out("$text\n")?; return 0 },
+            .Reject { message } => return usage(message),
+            .Run { call } => call,
         }
-        if args[0] == "update" {
-            let check = count == 2 && args[1] == "--check"
-            let pinned = count == 3 && args[1] == "--version" && stable(args[2])
-            if count != 1 && !check && !pinned { return usage() }
-            let target = if pinned { args[2].clone() } else { "" }
-            let result = try { update(version(), target, check)? } catch {
+        let home = std.sys.Env.var("HOME") ?? ""
+        let json = call.json
+        if call.command == "mose update" {
+            let pinned = call.values("--version")
+            let target = if pinned.is_empty() { "" } else { pinned[0].clone() }
+            let result = try { update(version(), target, !call.values("--check").is_empty())? } catch {
                 Refused { reason } => { std.sys.Stdio.eprintln(reason); return 1 },
             }
             std.sys.Stdio.write_out("${render_update(result, json)}\n")?
             return 0
         }
-        if count < 2 || (args[0] != "worktree" && args[0] != "wt") { return usage() }
-        if args[1] == "list" && count == 2 {
+        if call.command == "mose wt list" {
             let report = try { list_worktrees(home)? } catch {
                 Refused { reason } => { std.sys.Stdio.eprintln(reason); return 1 },
                 std.sys.IoError { path, kind } => { std.sys.Stdio.eprintln("$path: $kind"); return 1 },
@@ -243,26 +222,14 @@ pub fn main() -> u8 fails { std.sys.IoError } {
             std.sys.Stdio.write_out("${render_list(report, json)}\n")?
             return 0
         }
-        if count >= 3 && args[2].starts_with("-") { return usage() }
-        if args[1] == "cleanup-plan" || args[1] == "delete" {
-            if count < 3 || (count - 3) % 2 != 0 { return usage() }
-            let keep: Vec<str> = []
-            let approval = ""
-            for i in 0..((count-3)/2) {
-                let key = args[3+2*i].clone()
-                let value = args[4+2*i].clone()
-                if value.is_empty() || value.starts_with("-") { return usage() }
-                if key == "--keep-volume" && !keep.contains(value) { keep.push(value.clone()) }
-                else if key == "--approve" && args[1] == "delete" && approval.is_empty() { approval = value.clone() }
-                else { return usage() }
-            }
-            if args[1] == "cleanup-plan" {
-                let plan = cleanup_plan(home, args[2], keep)
-                std.sys.Stdio.write_out("${render_plan(plan, json)}\n")?
-                return if plan.blockers.is_empty() { 0 } else { 1 }
-            }
-            if approval.is_empty() { return usage() }
-            let result = try { delete_worktree(home, args[2], keep, approval)? } catch {
+        if call.command == "mose wt inspect" || call.command == "mose wt cleanup-plan" {
+            let plan = if call.command == "mose wt inspect" { inspect(home, call.arguments[0]) }
+                else { cleanup_plan(home, call.arguments[0], call.values("--keep-volume")) }
+            std.sys.Stdio.write_out("${render_plan(plan, json)}\n")?
+            return if plan.blockers.is_empty() { 0 } else { 1 }
+        }
+        if call.command == "mose wt delete" {
+            let result = try { delete_worktree(home, call.arguments[0], call.values("--keep-volume"), call.values("--approve")[0])? } catch {
                 Refused { reason } => { std.sys.Stdio.eprintln(reason); return 1 },
                 std.sys.IoError { path, kind } => { std.sys.Stdio.eprintln("$path: $kind"); return 1 },
             }
@@ -270,15 +237,8 @@ pub fn main() -> u8 fails { std.sys.IoError } {
             else { std.sys.Stdio.write_out("Deleted worktree: ${result.worktree}\nDeleted State: ${result.state}\nKept volumes: ${std.text.join(result.kept_volumes, ", ")}\n")? }
             return 0
         }
-        if count > 3 { return usage() }
-        if args[1] == "inspect" && count == 3 {
-            let plan = inspect(home, args[2])
-            std.sys.Stdio.write_out("${render_plan(plan, json)}\n")?
-            return if plan.blockers.is_empty() { 0 } else { 1 }
-        }
-        if args[1] != "create" { return usage() }
-        let root = if count == 3 { args[2].clone() } else { "." }
-        let result = try { create(home, root)? } catch {
+        if call.command != "mose wt create" { return usage("Not implemented: ${call.command}") }
+        let result = try { create(home, call.arguments[0])? } catch {
             Refused { reason } => { std.sys.Stdio.eprintln(reason); return 1 },
             std.sys.IoError { path, kind } => { std.sys.Stdio.eprintln("$path: $kind"); return 1 },
         }

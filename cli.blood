@@ -1,0 +1,310 @@
+namespace mose
+
+// One registry drives help, JSON and validation. Adding a command means adding
+// a spec here and a dispatch arm in main.
+@derive(std.Json)
+struct ArgumentSpec { name: str, r#type: str, required: bool, default: str = "", description: str }
+
+// type is flag, string or version. A `last` option only counts at the end of the line.
+@derive(std.Json)
+struct OptionSpec {
+    name: str,
+    aliases: Vec<str> = [],
+    r#type: str = "flag",
+    value_name: str = "",
+    required: bool = false,
+    repeatable: bool = false,
+    last: bool = false,
+    conflicts_with: Vec<str> = [],
+    description: str,
+}
+
+@derive(std.Json)
+struct CommandSpec {
+    command: str,
+    aliases: Vec<str> = [],
+    description: str,
+    usage: str,
+    arguments: Vec<ArgumentSpec> = [],
+    options: Vec<OptionSpec>,
+    examples: Vec<str>,
+    subcommands: Vec<str> = [],
+    requires_approval: bool = false,
+    safety: str,
+}
+
+@derive(std.Json)
+struct Catalog { commands: Vec<CommandSpec> }
+
+struct Given { name: str, value: str }
+struct Call { command: str, arguments: Vec<str> = [], options: Vec<Given> = [], json: bool = false }
+
+enum Cli {
+    Show { text: str },
+    Reject { message: str },
+    Run { call: Call },
+}
+
+fn with_common(move own: Vec<OptionSpec>) -> Vec<OptionSpec> {
+    own.push(OptionSpec { name: "--json", last: true, description: "Print JSON. Must be the final argument" })
+    own.push(OptionSpec { name: "--help", aliases: ["-h"], last: true, description: "Show help without running the command" })
+    own
+}
+
+fn keep_volume() -> OptionSpec {
+    OptionSpec { name: "--keep-volume", r#type: "string", value_name: "NAME", repeatable: true, description: "Preserve this exact Docker volume. Pass the same --keep-volume list to cleanup-plan and delete" }
+}
+
+fn tree_path() -> ArgumentSpec {
+    ArgumentSpec { name: "path", r#type: "path", required: true, description: "Absolute path of a managed worktree, ~/.worktree/<owner>/<repo>/<task>" }
+}
+
+fn commands() -> Vec<CommandSpec> {
+    [
+        CommandSpec {
+            command: "mose",
+            description: "mose - Manage Git worktrees and their resources",
+            usage: "mose <command> | --help-all | --version [--json]",
+            subcommands: ["wt", "update"],
+            options: with_common([
+                OptionSpec { name: "--help-all", conflicts_with: ["--version"], description: "Show the help of every command at once" },
+                OptionSpec { name: "--version", aliases: ["-v"], conflicts_with: ["--help-all"], description: "Show the installed version" },
+            ]),
+            examples: ["mose wt list", "mose wt create", "mose update --check"],
+            safety: "",
+        },
+        CommandSpec {
+            command: "mose update",
+            description: "Check for or install a stable release of mose",
+            usage: "mose update [--check | --version X.Y.Z] [--json]",
+            options: with_common([
+                OptionSpec { name: "--check", conflicts_with: ["--version"], description: "Report the latest release without installing it" },
+                OptionSpec { name: "--version", r#type: "version", value_name: "X.Y.Z", conflicts_with: ["--check"], description: "Install this stable release, including a downgrade" },
+            ]),
+            examples: ["mose update --check --json", "mose update", "mose update --version ${version()}"],
+            safety: "Replaces the running executable unless --check is given.",
+        },
+        CommandSpec {
+            command: "mose wt",
+            aliases: ["mose worktree"],
+            description: "Create, inspect and remove task worktrees",
+            usage: "mose wt <command> [--json]",
+            subcommands: ["list", "create", "inspect", "cleanup-plan", "delete"],
+            options: with_common([]),
+            examples: ["mose wt list", "mose wt create /path/to/repo --json", "mose worktree delete --help"],
+            safety: "Only delete removes data. It needs an approved cleanup-plan.",
+        },
+        CommandSpec {
+            command: "mose wt list",
+            aliases: ["mose worktree list"],
+            description: "List managed worktrees across repositories",
+            usage: "mose wt list [--json]",
+            options: with_common([]),
+            examples: ["mose wt list", "mose wt list --json"],
+            safety: "Read-only. A listed status is not permission to delete.",
+        },
+        CommandSpec {
+            command: "mose wt create",
+            aliases: ["mose worktree create"],
+            description: "Create a task worktree, or re-enter an existing linked one",
+            usage: "mose wt create [root] [--json]",
+            arguments: [ArgumentSpec { name: "root", r#type: "path", required: false, default: ".", description: "Repository root to branch from, or a linked worktree to re-enter" }],
+            options: with_common([]),
+            examples: ["mose wt create", "mose wt create /path/to/repo --json"],
+            safety: "Writes a branch, worktree and State. May fetch, fast-forward the main checkout, and run Git hooks and package install scripts. Use trusted repositories only.",
+        },
+        CommandSpec {
+            command: "mose wt inspect",
+            aliases: ["mose worktree inspect"],
+            description: "Show the ownership and Docker resources of a worktree",
+            usage: "mose wt inspect <path> [--json]",
+            arguments: [tree_path()],
+            options: with_common([]),
+            examples: ["mose wt inspect /home/me/.worktree/owner/repo/task --json"],
+            safety: "Read-only.",
+        },
+        CommandSpec {
+            command: "mose wt cleanup-plan",
+            aliases: ["mose worktree cleanup-plan"],
+            description: "Plan a deletion and print its approval token",
+            usage: "mose wt cleanup-plan <path> [--keep-volume NAME]... [--json]",
+            arguments: [tree_path()],
+            options: with_common([keep_volume()]),
+            examples: [
+                "mose wt cleanup-plan /home/me/.worktree/owner/repo/task",
+                "mose wt cleanup-plan /home/me/.worktree/owner/repo/task --keep-volume app_db --keep-volume app_cache --json",
+            ],
+            safety: "Read-only. A successful plan is not approval. Show it to the user and get explicit approval before delete.",
+        },
+        CommandSpec {
+            command: "mose wt delete",
+            aliases: ["mose worktree delete"],
+            description: "Delete an approved worktree, its State, containers and private volumes",
+            usage: "mose wt delete <path> --approve TOKEN [--keep-volume NAME]... [--json]",
+            arguments: [tree_path()],
+            options: with_common([
+                OptionSpec { name: "--approve", r#type: "string", value_name: "TOKEN", required: true, description: "Token from the cleanup-plan that the user approved" },
+                keep_volume(),
+            ]),
+            examples: [
+                "mose wt delete /home/me/.worktree/owner/repo/task --approve TOKEN",
+                "mose wt delete /home/me/.worktree/owner/repo/task --approve TOKEN --keep-volume app_db --keep-volume app_cache",
+            ],
+            requires_approval: true,
+            safety: "Run mose wt cleanup-plan first. Show the plan to the user and get explicit approval before using the token. Shared or unverified resources are not deleted.",
+        },
+    ]
+}
+
+fn Call.values(call: Call, name: str) -> Vec<str> {
+    let values: Vec<str> = []
+    for given in call.options { if given.name == name { values.push(given.value.clone()) } }
+    values
+}
+
+fn child_of(specs: Vec<CommandSpec>, parent: CommandSpec, token: str) -> Option<CommandSpec> {
+    for name in parent.subcommands {
+        for spec in specs {
+            if spec.command == "${parent.command} $name" &&
+                (name == token || spec.aliases.contains("${parent.command} $token")) { return .Some(spec.clone()) }
+        }
+    }
+    .None
+}
+
+fn option_of(spec: CommandSpec, token: str) -> Option<OptionSpec> {
+    for option in spec.options {
+        if option.name == token || option.aliases.contains(token) { return .Some(option.clone()) }
+    }
+    .None
+}
+
+fn command_list(spec: CommandSpec, specs: Vec<CommandSpec>) -> str {
+    if spec.subcommands.is_empty() { return "" }
+    let text = "\nCommands:\n"
+    let prefix = "${spec.command} "
+    for name in spec.subcommands {
+        let .Some(child) = child_of(specs, spec, name) else { continue }
+        let label = name.clone()
+        for alias in child.aliases {
+            if alias.starts_with(prefix) { label.push(", ${alias[prefix.len()..alias.len()]}") }
+        }
+        text.push("  $label${std.text.repeat(" ", 16 - std.num.min(14, label.len()))}${child.description}\n")
+    }
+    text
+}
+
+fn render_help(spec: CommandSpec, specs: Vec<CommandSpec>) -> str {
+    let text = "${spec.description}\n\nUsage: ${spec.usage}\n"
+    for alias in spec.aliases { text.push("Alias: $alias\n") }
+    text.push(command_list(spec, specs))
+    if !spec.arguments.is_empty() { text.push("\nArguments:\n") }
+    for item in spec.arguments {
+        let note = if item.required { "required" } else { "default: ${item.default}" }
+        text.push("  ${item.name}  ${item.description} ($note)\n")
+    }
+    text.push("\nOptions:\n")
+    for option in spec.options {
+        let label = ""
+        for alias in option.aliases { label.push("$alias, ") }
+        label.push(option.name)
+        if !option.value_name.is_empty() { label.push(" ${option.value_name}") }
+        text.push("  $label${std.text.repeat(" ", 21 - std.num.min(19, label.len()))}${option.description}")
+        if option.required { text.push(" (required)") }
+        if option.repeatable { text.push(" (repeatable)") }
+        text.push("\n")
+    }
+    text.push("\nExamples:\n")
+    for example in spec.examples { text.push("  $example\n") }
+    if spec.requires_approval { text.push("\nRequires approval: yes\n") }
+    if !spec.safety.is_empty() { text.push("\nSafety: ${spec.safety}\n") }
+    if !spec.subcommands.is_empty() { text.push("\nRun '${spec.command} <command> --help' for details.\n") }
+    text.trim().clone()
+}
+
+fn reject(spec: CommandSpec, specs: Vec<CommandSpec>, problem: str) -> Cli {
+    let text = "$problem\nUsage: ${spec.usage}\n${command_list(spec, specs)}"
+    if spec.requires_approval { text.push("Safety: ${spec.safety}\n") }
+    text.push("Help: ${spec.command} --help")
+    Cli.Reject { message: text }
+}
+
+// Point at the command elsewhere in the tree whose name starts with the token.
+fn unknown_command(spec: CommandSpec, specs: Vec<CommandSpec>, token: str) -> Cli {
+    let problem = "Unknown command: ${spec.command} $token"
+    for candidate in specs {
+        let parts = candidate.command.split(" ")
+        let leaf = parts[parts.len()-1].clone()
+        if parts.len() > 1 && (leaf == token || (token.len() >= 3 && leaf.starts_with(token))) {
+            return Cli.Reject { message: "$problem\nDid you mean: ${candidate.command}\nHelp: ${spec.command} --help" }
+        }
+    }
+    reject(spec, specs, problem)
+}
+
+fn parse_cli(args: Vec<str>) -> Cli {
+    let specs = commands()
+    let rest = args.clone()
+    let json = !rest.is_empty() && rest[rest.len()-1] == "--json"
+    if json { rest.truncate(rest.len()-1) }
+    let help = !rest.is_empty() && (rest[rest.len()-1] == "--help" || rest[rest.len()-1] == "-h")
+    if help { rest.truncate(rest.len()-1) }
+
+    let spec = specs[0].clone()
+    let at: u64 = 0
+    while at < rest.len() {
+        let .Some(child) = child_of(specs, spec, rest[at]) else { break }
+        spec = child
+        at = at + 1
+    }
+    let group = !spec.subcommands.is_empty()
+    if group && at < rest.len() && !rest[at].starts_with("-") { return unknown_command(spec, specs, rest[at]) }
+    if help { return Cli.Show { text: if json { std.json.encode(spec) } else { render_help(spec, specs) } } }
+    if group && at == rest.len() { return Cli.Reject { message: render_help(spec, specs) } }
+    for i in at..rest.len() {
+        if option_of(spec, rest[i]) is .Some(option) {
+            if option.last { return reject(spec, specs, "${rest[i]} must come last") }
+        }
+    }
+
+    let call = Call { command: spec.command.clone(), json: json }
+    for item in spec.arguments {
+        if at < rest.len() && !rest[at].starts_with("-") {
+            call.arguments.push(rest[at].clone())
+            at = at + 1
+        } else if item.required { return reject(spec, specs, "Missing argument: <${item.name}> (before any option)") }
+        else { call.arguments.push(item.default.clone()) }
+    }
+    while at < rest.len() {
+        let token = rest[at].clone()
+        at = at + 1
+        if !token.starts_with("-") { return reject(spec, specs, "Unexpected argument: $token") }
+        let .Some(option) = option_of(spec, token) else { return reject(spec, specs, "Unknown option: $token") }
+        for given in call.options {
+            if given.name == option.name && !option.repeatable { return reject(spec, specs, "$token can be used only once") }
+            if option.conflicts_with.contains(given.name) { return reject(spec, specs, "$token cannot be combined with ${given.name}") }
+        }
+        let value = ""
+        if option.r#type != "flag" {
+            if at == rest.len() || rest[at].is_empty() || rest[at].starts_with("-") { return reject(spec, specs, "Missing value: $token ${option.value_name}") }
+            value = rest[at].clone()
+            at = at + 1
+            if option.r#type == "version" && !stable(value) { return reject(spec, specs, "$token expects a stable release X.Y.Z") }
+            if call.values(option.name).contains(value) { return reject(spec, specs, "Duplicate value: $token $value") }
+        }
+        call.options.push(Given { name: option.name.clone(), value: value })
+    }
+    for option in spec.options {
+        if option.required && call.values(option.name).is_empty() { return reject(spec, specs, "Missing option: ${option.name} ${option.value_name}") }
+    }
+    if !group { return Cli.Run { call: call } }
+
+    // Only the root group has options of its own, and both just print.
+    if !call.values("--version").is_empty() {
+        return Cli.Show { text: if json { "{\"version\":\"${version()}\"}" } else { "mose ${version()}" } }
+    }
+    if json { return Cli.Show { text: std.json.encode(Catalog { commands: specs }) } }
+    let pages: Vec<str> = []
+    for item in specs { pages.push("# ${item.command}\n${render_help(item, specs)}") }
+    Cli.Show { text: std.text.join(pages, "\n\n") }
+}

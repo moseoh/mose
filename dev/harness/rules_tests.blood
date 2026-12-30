@@ -14,12 +14,14 @@ test "영어로만 쓴 명세와 중복된 한글 명세는 각각 위반으로 
 }
 
 test "명령 진입 함수는 간접 테스트만으로 통과하지 않는다" {
-    let errors: Vec<str> = []
-    let item = symbol("mose.create", "")
-    check_reach(item, [Choice { name: "간접", depth: 2 }], mut errors)
-    assert errors.len() == 1 && errors[0].starts_with("SPEC001")
-    check_reach(item, [Choice { name: "직접", depth: 1 }], mut errors)
-    assert errors.len() == 1
+    for entry in ["mose.create", "mose.parse_cli"] {
+        let errors: Vec<str> = []
+        let item = symbol(entry, "")
+        check_reach(item, [Choice { name: "간접", depth: 2 }], mut errors)
+        assert errors.len() == 1 && errors[0].starts_with("SPEC001")
+        check_reach(item, [Choice { name: "직접", depth: 1 }], mut errors)
+        assert errors.len() == 1
+    }
 }
 
 test "보조 함수는 간접 테스트를 허용하지만 관련 테스트가 없으면 실패한다" {
