@@ -111,12 +111,12 @@ fn commands() -> Vec<CommandSpec> {
             arguments: [ArgumentSpec { name: "root", r#type: "path", required: false, default: ".", description: "Repository root to branch from, or a linked worktree to re-enter" }],
             options: with_common([]),
             examples: ["mose wt create", "mose wt create /path/to/repo --json"],
-            safety: "Writes a branch, worktree and State. May fetch, fast-forward the main checkout, and run Git hooks and package install scripts. Use trusted repositories only.",
+            safety: "Writes a branch, worktree and State. May fetch, fast-forward the main checkout, and run Git hooks and package install scripts. Use trusted repositories only. For private resources use the returned resource_id as the Compose project or Incus -c user.mose.resource-id=VALUE.",
         },
         CommandSpec {
             command: "mose wt inspect",
             aliases: ["mose worktree inspect"],
-            description: "Show the ownership and Docker resources of a worktree",
+            description: "Inspect worktree ownership, Docker and Incus resources",
             usage: "mose wt inspect <path> [--json]",
             arguments: [tree_path()],
             options: with_common([]),
@@ -134,12 +134,12 @@ fn commands() -> Vec<CommandSpec> {
                 "mose wt cleanup-plan /home/me/.worktree/owner/repo/task",
                 "mose wt cleanup-plan /home/me/.worktree/owner/repo/task --keep-volume app_db --keep-volume app_cache --json",
             ],
-            safety: "Read-only. A successful plan is not approval. Show it to the user and get explicit approval before delete.",
+            safety: "Read-only. Review ignored paths, volumes and Incus snapshots with the user. Missing CLIs are skipped; installed engines must respond. A plan is not approval.",
         },
         CommandSpec {
             command: "mose wt delete",
             aliases: ["mose worktree delete"],
-            description: "Delete an approved worktree, its State, containers and private volumes",
+            description: "Delete an approved worktree, State and private resources",
             usage: "mose wt delete <path> --approve TOKEN [--keep-volume NAME]... [--json]",
             arguments: [tree_path()],
             options: with_common([
@@ -151,7 +151,7 @@ fn commands() -> Vec<CommandSpec> {
                 "mose wt delete /home/me/.worktree/owner/repo/task --approve TOKEN --keep-volume app_db --keep-volume app_cache",
             ],
             requires_approval: true,
-            safety: "Run mose wt cleanup-plan first. Show the plan to the user and get explicit approval before using the token. Shared or unverified resources are not deleted.",
+            safety: "Run mose wt cleanup-plan first. Show the plan to the user and get explicit approval before using the token. Ignored files (including .env) and snapshots of approved Incus instances will be lost. Verify Docker context and Incus remote/project.",
         },
     ]
 }

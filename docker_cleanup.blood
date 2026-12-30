@@ -89,6 +89,7 @@ fn select_docker(mut plan: Plan, keep: Vec<str>) needs { Cleanup } fails { Refus
     for name in keep {
         if !plan.compose_volumes.contains(name) { fail Refused { reason: "unknown-keep-volume:$name" } }
     }
+    if plan.docker == "not-installed" { return }
     let shared = Cleanup.external_volumes(plan.worktree, plan.state, plan.compose_containers)?
     for item in plan.resources {
         if item.kind == "container" {
@@ -106,6 +107,10 @@ fn select_docker(mut plan: Plan, keep: Vec<str>) needs { Cleanup } fails { Refus
 }
 
 fn remove_docker(plan: Plan) needs { Docker, Cleanup } fails { Refused } {
+    if plan.docker == "not-installed" {
+        if Docker.installed() { fail Refused { reason: "docker-inventory-changed" } }
+        return
+    }
     for item in plan.resources {
         if item.kind == "volume" {
             if !plan.remove_volumes.contains(item.name) { continue }
@@ -119,7 +124,7 @@ fn remove_docker(plan: Plan) needs { Docker, Cleanup } fails { Refused } {
     }
     let remaining = Plan { worktree: plan.worktree.clone(), resource_id: plan.resource_id.clone() }
     discover(mut remaining)
-    if !remaining.blockers.is_empty() || !remaining.compose_containers.is_empty() || remaining.compose_volumes != plan.keep_volumes {
+    if remaining.docker != "available" || !remaining.blockers.is_empty() || !remaining.compose_containers.is_empty() || remaining.compose_volumes != plan.keep_volumes {
         fail Refused { reason: "docker-inventory-changed" }
     }
     let _ = Cleanup.external_volumes(plan.worktree, plan.state, [])?

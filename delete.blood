@@ -1,7 +1,7 @@
 namespace mose
 
 @derive(std.Json)
-struct Deleted { worktree: str, state: str, removed_containers: Vec<str>, removed_volumes: Vec<str>, kept_volumes: Vec<str> }
+struct Deleted { worktree: str, state: str, removed_containers: Vec<str>, removed_volumes: Vec<str>, kept_volumes: Vec<str>, removed_incus: Vec<IncusInstance> }
 
 fn approval_id(plan: Plan) -> str {
     std.enc.hex_str(std.crypto.sha256(std.json.encode(plan)))
@@ -20,9 +20,6 @@ fn check_git(mut plan: Plan) needs { Git, std.sys.Fs } fails { Refused } {
     let ignored = git(tree, ["ls-files", "--others", "--ignored", "--exclude-standard", "--directory", "-z"])?
     for name in ignored.split("\0") {
         if name.is_empty() { continue }
-        if name != "node_modules/" && name != "dist/" && name != "coverage/" && name != ".DS_Store" {
-            fail Refused { reason: "ignored-files: inspect git ls-files --others --ignored --exclude-standard --directory" }
-        }
         plan.generated.push(name.clone())
     }
     for line in git(tree, ["ls-files", "-v"])?.lines() {
@@ -62,7 +59,7 @@ fn check_state(mut plan: Plan) needs { std.sys.Fs } fails { Refused, std.sys.IoE
     plan.state_version = std.enc.hex_str(std.crypto.sha256(fingerprint))
 }
 
-fn cleanup_plan(home: str, tree: str, keep: Vec<str>) -> Plan needs { std.sys.Fs, Git, Docker, Cleanup } {
+fn cleanup_plan(home: str, tree: str, keep: Vec<str>) -> Plan needs { std.sys.Fs, Git, Docker, Cleanup, Incus } {
     let plan = inspect(home, tree)
     if !plan.blockers.is_empty() { return plan }
     try {
@@ -78,7 +75,7 @@ fn cleanup_plan(home: str, tree: str, keep: Vec<str>) -> Plan needs { std.sys.Fs
 }
 
 fn delete_worktree(home: str, tree: str, keep: Vec<str>, approval: str) -> Deleted
-    needs { std.sys.Fs, Git, Docker, Cleanup } fails { Refused, std.sys.IoError } {
+    needs { std.sys.Fs, Git, Docker, Cleanup, Incus } fails { Refused, std.sys.IoError } {
     if approval.is_empty() || !worktree_owner(home, tree).blockers.is_empty() { fail Refused { reason: "ownership-or-approval-missing" } }
     let common = git(tree, ["rev-parse", "--path-format=absolute", "--git-common-dir"])?
     let lock = "$common/worktree-task.lock"
@@ -89,6 +86,10 @@ fn delete_worktree(home: str, tree: str, keep: Vec<str>, approval: str) -> Delet
         fail Refused { reason: "plan-changed-or-blocked: run wt cleanup-plan again" }
     }
     remove_docker(plan)?
+    if !plan.incus.instances.is_empty() { remove_incus(plan.incus, plan.resource_id)? }
+    let expected = plan.incus.clone()
+    expected.instances = []
+    if incus_for_worktree(plan)? != expected { fail Refused { reason: "incus-inventory-changed" } }
     let current = worktree_owner(home, tree)
     if !current.blockers.is_empty() { fail Refused { reason: "ownership-changed" } }
     check_git(mut current)?
@@ -106,5 +107,5 @@ fn delete_worktree(home: str, tree: str, keep: Vec<str>, approval: str) -> Delet
     }
     std.sys.Fs.remove_os(std.path.OsPath.from_str("$state/.worktree.json"))?
     std.sys.Fs.remove_os(std.path.OsPath.from_str(state))?
-    Deleted { worktree: tree.clone(), state, removed_containers: plan.remove_containers.clone(), removed_volumes: plan.remove_volumes.clone(), kept_volumes: plan.keep_volumes.clone() }
+    Deleted { worktree: tree.clone(), state, removed_containers: plan.remove_containers.clone(), removed_volumes: plan.remove_volumes.clone(), kept_volumes: plan.keep_volumes.clone(), removed_incus: plan.incus.instances.clone() }
 }

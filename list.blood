@@ -4,18 +4,24 @@ namespace mose
 struct WorktreeRow {
     repository: str, worktree: str, state: str, resource_id: str,
     branch: str = "", status: str, containers: Option<u64>, volumes: Option<u64>,
+    incus_vms: Option<u64>, incus_containers: Option<u64>, incus_snapshots: Option<u64>,
 }
 
 @derive(std.Json)
-struct WorktreeList { worktrees: Vec<WorktreeRow> = [], warnings: Vec<str> = [] }
+struct WorktreeList {
+    worktrees: Vec<WorktreeRow> = [], warnings: Vec<str> = [],
+    docker: str = "unchecked", incus: str = "unchecked",
+}
 
 // This is a label index, not permission to remove anything. Detailed identity
 // and usage checks belong to inspect and cleanup-plan, not a per-row subprocess.
 service ComposeIndex {
+    fn installed() -> bool;
     fn projects(kind: str) -> Vec<str> fails { Refused };
 }
 
-layer ComposeIndex.Cli: ComposeIndex needs { std.sys.Process } {
+layer ComposeIndex.Cli: ComposeIndex needs { std.sys.Process, std.sys.Fs, std.sys.Env } {
+    fn installed() -> bool { cli_present("docker") }
     fn projects(kind: str) -> Vec<str> fails { Refused } {
         let cmd = std.sys.command("docker")
         cmd.args = [kind.clone(), "ls", "--filter", "label=com.docker.compose.project", "--format", r#"{{.Label "com.docker.compose.project"}}"#]
@@ -79,7 +85,20 @@ fn head_info(head: str) -> (str, str) {
     ("unverified", "")
 }
 
-fn list_worktrees(home: str) -> WorktreeList needs { std.sys.Fs, ComposeIndex } fails { std.sys.IoError, Refused } {
+fn incus_counts(inventory: IncusInventory, id: str) -> (Option<u64>, Option<u64>, Option<u64>) {
+    if inventory.status != "available" { return (.None, .None, .None) }
+    let vms: u64 = 0
+    let containers: u64 = 0
+    let snapshots: u64 = 0
+    for item in inventory.instances {
+        if item.resource_id != id { continue }
+        if item.kind == "virtual-machine" { vms = vms + 1 } else { containers = containers + 1 }
+        snapshots = snapshots + item.snapshots.len()
+    }
+    (.Some(vms), .Some(containers), .Some(snapshots))
+}
+
+fn list_worktrees(home: str) -> WorktreeList needs { std.sys.Fs, ComposeIndex, Incus } fails { std.sys.IoError, Refused } {
     if !home.starts_with("/") { fail Refused { reason: "An absolute HOME is required" } }
     let trees = scan_root(home, "$home/.worktree")?
     let states = scan_root(home, "$home/.worktree-state")?
@@ -89,8 +108,17 @@ fn list_worktrees(home: str) -> WorktreeList needs { std.sys.Fs, ComposeIndex } 
     keys.sort()
     let report = WorktreeList {}
     if keys.is_empty() { return report }
-    let containers = counts("container", mut report.warnings)
-    let volumes = counts("volume", mut report.warnings)
+    let docker = ComposeIndex.installed()
+    let containers: Option<Map<str, u64>> = if docker { counts("container", mut report.warnings) } else { .None }
+    let volumes: Option<Map<str, u64>> = if docker { counts("volume", mut report.warnings) } else { .None }
+    report.docker = if !docker { "not-installed" } else if report.warnings.is_empty() { "available" } else { "unavailable" }
+    let incus = try { incus_inventory()? } catch {
+        Refused { reason } => {
+            report.warnings.push(reason.clone())
+            IncusInventory { status: "unavailable" }
+        },
+    }
+    report.incus = incus.status.clone()
     for key in keys {
         let parts = key.split("/")
         let tree = "$home/.worktree/$key"
@@ -102,7 +130,9 @@ fn list_worktrees(home: str) -> WorktreeList needs { std.sys.Fs, ComposeIndex } 
                 let dir = owned_git_dir(tree, state)
                 if dir.is_empty() { ("unverified", "") } else { head_info(read("$dir/HEAD").trim()) }
             }
+        let (incus_vms, incus_containers, incus_snapshots) = incus_counts(incus, id)
         report.worktrees.push(WorktreeRow {
+            incus_vms, incus_containers, incus_snapshots,
             repository: "${parts[0]}/${parts[1]}", worktree: tree.clone(), state: state.clone(),
             resource_id: id.clone(), branch, status, containers: count_for(containers, id), volumes: count_for(volumes, id),
         })
@@ -118,14 +148,15 @@ fn tally(n: Option<u64>) -> str {
 fn render_list(report: WorktreeList, json: bool) -> str {
     if json { return std.json.encode(report) }
     if report.worktrees.is_empty() { return "No managed worktrees or State directories." }
-    let text = "STATUS         CTR  VOL  WORKTREE (relative to ~/.worktree)  [BRANCH]"
+    let text = "Docker: ${report.docker}  Incus: ${report.incus}\nSTATUS         CTR  VOL  VM   CT   SNAP WORKTREE (relative to ~/.worktree)  [BRANCH]"
     for row in report.worktrees {
         let status = row.status.clone()
-        let ctr = tally(row.containers)
-        let vol = tally(row.volumes)
         let name = std.path.file_name(row.worktree) ?? "?"
         text.push("\n$status${std.text.repeat(" ", 15-std.num.min(15, status.len()))}")
-        text.push("$ctr${std.text.repeat(" ", 5-std.num.min(4, ctr.len()))}$vol${std.text.repeat(" ", 5-std.num.min(4, vol.len()))}")
+        for value in [row.containers, row.volumes, row.incus_vms, row.incus_containers, row.incus_snapshots] {
+            let n = tally(value)
+            text.push("$n${std.text.repeat(" ", 5-std.num.min(4, n.len()))}")
+        }
         text.push("${row.repository}/$name")
         if !row.branch.is_empty() { text.push("  [${row.branch}]") }
     }

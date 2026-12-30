@@ -23,7 +23,7 @@ test "전체 도움말에서 발견한 명령을 각 단계에서 열면 같은 
         let home = tmp.path()
         let exe = build_cli(home)?
         std.sys.Fs.make_dir_all("$home/bin")?
-        for tool in ["git", "docker", "curl"] {
+        for tool in ["git", "docker", "incus", "curl"] {
             let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str("$home/bin/$tool"), .CreateNew, 448u32)?
             defer std.sys.Fs.close(move fd)?
             std.sys.Fs.write_all(fd, r#"#!/bin/sh

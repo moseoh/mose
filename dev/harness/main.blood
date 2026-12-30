@@ -44,7 +44,7 @@ fn check_names(tests: Vec<Symbol>, mut errors: Vec<str>) {
 
 fn check_effects(item: Symbol, mut errors: Vec<str>) {
     let name = item.name.clone()
-    let adapter = item.kind == "layer" && (name == "mose.Git.Cli" || name == "mose.Releases.GitHub" || name == "mose.Docker.Cli" || name == "mose.ComposeIndex.Cli" || name == "mose.Cleanup.Cli" || name == "mose.DependencyInstaller.Local")
+    let adapter = item.kind == "layer" && (name == "mose.Git.Cli" || name == "mose.Releases.GitHub" || name == "mose.Incus.Cli" || name == "mose.Docker.Cli" || name == "mose.ComposeIndex.Cli" || name == "mose.Cleanup.Cli" || name == "mose.DependencyInstaller.Local")
     if item.sig.contains("std.sys.Process") && !adapter {
         errors.push("ARCH001 ${item.file}: $name — 프로세스 실행을 외부 서비스의 구현 레이어로 옮기세요.")
     }

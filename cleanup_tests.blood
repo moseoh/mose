@@ -39,6 +39,7 @@ test "소유권 기록과 Git 양방향 경로가 모두 일치해야 소유권�
 }
 
 layer Docker.Fixture: Docker {
+    fn installed() -> bool { true }
     fn lookup(kind: str, reference: str) -> Resource fails { Refused } {
         let project = resource_id("/home/.worktree-state/org/repo/task", "task")
         let name = if kind == "container" { "db" } else { reference.clone() }
@@ -52,7 +53,7 @@ layer Docker.Fixture: Docker {
 }
 
 test "작업 소유권을 확인하면 해당 프로젝트의 컨테이너와 볼륨을 구분해 보여 준다" {
-    provide { std.sys.MemFs, Docker.Fixture } {
+    provide { std.sys.MemFs, Docker.Fixture, Incus.Absent } {
         let tree = "/home/.worktree/org/repo/task"
         let state = "/home/.worktree-state/org/repo/task"
         let dir = "/repo/.git/worktrees/task"

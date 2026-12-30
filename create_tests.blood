@@ -19,7 +19,7 @@ test "기존 상태는 같은 작업만 재사용할 수 있고 기록을 보존
         }
         assert rejected
         assert read("/state/task.md") == "keep"
-        assert directory("/state/data") && directory("/state/vagrant")
+        assert directory("/state/data") && !std.sys.Fs.exists("/state/vagrant")?
     }
 }
 

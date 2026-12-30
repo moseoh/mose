@@ -10,7 +10,35 @@ test "Docker 조회는 환경 변수를 요청하지 않고 볼륨의 생성 시
     assert item.project == "task" && item.engine == "local" && item.created == "2026-01-01T00:00:00Z"
 }
 
+test "실행 경로에 없는 엔진만 건너뛰고 실행 권한이 없는 파일도 설치로 본다" {
+    provide { std.sys.MemFs, std.sys.SystemEnv } {
+        assert !cli_present("docker")
+        let path = (std.sys.Env.var("PATH") ?? "").split(":")[0].clone()
+        std.sys.Fs.make_dir_all(path)?
+        std.sys.write_text("$path/docker", "not executable")?
+        assert cli_present("docker")
+    }
+}
+
+layer Docker.Absent: Docker {
+    fn installed() -> bool { false }
+    fn list_project(kind: str, id: str) -> Vec<str> { assert false; [] }
+    fn lookup(kind: str, reference: str) -> Resource fails { Refused } { fail Refused { reason: "unexpected lookup" } }
+}
+
+test "Docker 미설치는 조회 실패와 구분하며 기존 컨테이너 기록을 무시하지 않는다" {
+    provide { Docker.Absent } {
+        let plan = sample()
+        discover(mut plan)
+        assert plan.docker == "not-installed" && plan.blockers.is_empty()
+        plan.recorded_containers.push("known")
+        compare_records(mut plan, [])
+        assert !plan.blockers.is_empty()
+    }
+}
+
 layer Docker.Untrusted: Docker {
+    fn installed() -> bool { true }
     fn list_project(kind: str, id: str) -> Vec<str> {
         if kind == "volume" { return ["shared", "foreign", "replaced", "missing", "valid"] }
         []
@@ -33,6 +61,7 @@ test "목록에 있더라도 실물 조회에서 라벨이나 식별자가 다�
 }
 
 layer Docker.Offline: Docker {
+    fn installed() -> bool { true }
     fn list_project(kind: str, id: str) -> Vec<str> fails { std.sys.IoError } {
         fail std.sys.IoError { path: "docker", kind: .NotFound }
     }
@@ -43,6 +72,7 @@ test "Docker 조회 실패를 정리 대상이 없는 상태로 보고하지 않
     provide { Docker.Offline } {
         let plan = sample()
         discover(mut plan)
+        assert plan.docker == "unavailable" && render_plan(plan, false).contains("Start Docker")
         assert plan.blockers.contains("containers-unavailable")
         assert plan.blockers.contains("volumes-unavailable")
     }

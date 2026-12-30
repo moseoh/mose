@@ -5,6 +5,8 @@ struct Plan {
     worktree: str,
     state: str = "",
     resource_id: str = "",
+    docker: str = "unchecked",
+    incus: IncusInventory = IncusInventory { status: "unchecked" },
     resources: Vec<Resource> = [],
     recorded_containers: Vec<str> = [],
     recorded_volumes: Vec<str> = [],
@@ -92,6 +94,7 @@ fn collect_ids(value: std.json.Value, mut ids: Vec<str>) {
 fn inventory(mut plan: Plan) -> Vec<Resource> needs { std.sys.Fs } {
     let state = plan.state.clone()
     for name in ["data", "vagrant"] {
+        if name == "vagrant" && !(std.sys.Fs.exists("$state/$name") ?? true) { continue }
         if !directory("$state/$name") { plan.review.push("$name-unavailable"); continue }
         let entries = std.sys.Fs.list("$state/$name") ?? { plan.review.push("$name-unreadable"); continue }
         if !entries.is_empty() { plan.review.push("$name-not-empty") }
@@ -110,12 +113,25 @@ fn inventory(mut plan: Plan) -> Vec<Resource> needs { std.sys.Fs } {
     registered
 }
 
+// Only confirmed absence skips an engine. A broken symlink, permission error
+// or inaccessible PATH must still go through the normal connection checks.
+fn cli_present(name: str) -> bool needs { std.sys.Fs, std.sys.Env } {
+    let path = std.sys.Env.var("PATH") ?? return true
+    for dir in path.split(":") {
+        let base = if dir.is_empty() { "." } else { dir.clone() }
+        if std.sys.Fs.exists("$base/$name") ?? true { return true }
+    }
+    false
+}
+
 service Docker {
+    fn installed() -> bool;
     fn lookup(kind: str, reference: str) -> Resource fails { Refused };
     fn list_project(kind: str, id: str) -> Vec<str> fails { std.sys.IoError, std.sys.Nonzero };
 }
 
-layer Docker.Cli: Docker needs { std.sys.Process } {
+layer Docker.Cli: Docker needs { std.sys.Process, std.sys.Fs, std.sys.Env } {
+    fn installed() -> bool { cli_present("docker") }
     fn lookup(kind: str, reference: str) -> Resource fails { Refused } {
         let cmd = std.sys.command("docker")
         cmd.timeout_ns = 5000000000
@@ -157,12 +173,22 @@ fn worktree_owner(home: str, path: str) -> Plan needs { std.sys.Fs } {
     plan
 }
 
-fn inspect(home: str, path: str) -> Plan needs { std.sys.Fs, Docker } {
+fn inspect(home: str, path: str) -> Plan needs { std.sys.Fs, Docker, Incus } {
     let plan = worktree_owner(home, path)
     if !plan.blockers.is_empty() { return plan }
     let previous = inventory(mut plan)
     discover(mut plan)
     compare_records(mut plan, previous)
+    plan.incus = try { incus_for_worktree(plan)? } catch {
+        Refused { reason } => {
+            plan.blockers.push(reason.clone())
+            let status = if reason == "incus-external-bind-mount" { "blocked" } else { "unavailable" }
+            IncusInventory { status }
+        },
+    }
+    for item in plan.incus.instances {
+        if !item.issue.is_empty() { plan.blockers.push("incus-instance-blocked:${item.name}:${item.issue}") }
+    }
     plan
 }
 
@@ -171,6 +197,20 @@ fn render_plan(plan: Plan, json: bool) -> str {
     let text = "Worktree: ${plan.worktree}\n"
     if !plan.state.is_empty() { text.push("State: ${plan.state}\n") }
     if !plan.resource_id.is_empty() { text.push("Resource ID: ${plan.resource_id}\n") }
+    text.push("Docker: ${plan.docker}\n")
+    if plan.docker == "unavailable" { text.push("Start Docker or check context and permissions, then retry.\n") }
+    text.push("Incus: ${plan.incus.status}")
+    if !plan.incus.remote.is_empty() { text.push(" (remote=${plan.incus.remote}, project=${plan.incus.project}, server=${plan.incus.server})") }
+    text.push("\n")
+    if plan.incus.status == "unavailable" { text.push("Start Incus or check remote, project and permissions, then retry.\n") }
+    for item in plan.incus.instances {
+        let action = if plan.approval.is_empty() { "Incus" } else { "Stop and delete Incus" }
+        text.push("$action ${item.kind}: ${item.name} (uuid=${item.uuid})\n")
+        for snapshot in item.snapshots {
+            let label = if plan.approval.is_empty() { "Incus snapshot" } else { "Delete Incus snapshot" }
+            text.push("$label: ${item.name}/$snapshot\n")
+        }
+    }
     for id in plan.recorded_containers { text.push("Recorded container: $id\n") }
     for name in plan.recorded_volumes { text.push("Recorded volume: $name\n") }
     for item in plan.resources {
@@ -180,7 +220,7 @@ fn render_plan(plan: Plan, json: bool) -> str {
     for item in plan.blockers { text.push("Blocker: $item\n") }
     if !plan.approval.is_empty() {
         text.push("Remove worktree and State (keep Git branch): ${plan.worktree}, ${plan.state}\n")
-        for path in plan.generated { text.push("Remove generated path: $path\n") }
+        for path in plan.generated { text.push("Remove ignored path: ${std.json.encode(path)}\n") }
         for file in plan.state_files { text.push("Remove State file: $file\n") }
         for id in plan.remove_containers { text.push("Stop and remove container: $id\n") }
         for name in plan.remove_volumes { text.push("Delete volume and data: $name\n") }
@@ -197,7 +237,7 @@ fn usage(message: str) -> u8 needs { std.sys.Stdio } {
 }
 
 pub fn main() -> u8 fails { std.sys.IoError } {
-    provide { std.sys.Host, Releases.GitHub, Git.Cli, Docker.Cli, ComposeIndex.Cli, Cleanup.Cli, DependencyInstaller.Local } {
+    provide { std.sys.Host, Releases.GitHub, Git.Cli, Docker.Cli, Incus.Cli, ComposeIndex.Cli, Cleanup.Cli, DependencyInstaller.Local } {
         let call = match parse_cli(std.os.args()) {
             .Show { text } => { std.sys.Stdio.write_out("$text\n")?; return 0 },
             .Reject { message } => return usage(message),
@@ -245,7 +285,7 @@ pub fn main() -> u8 fails { std.sys.IoError } {
         if json { std.sys.Stdio.write_out("${std.json.encode(result)}\n")? }
         else {
             std.sys.Stdio.write_out("Worktree: ${result.worktree}\nState: ${result.state}\nResource ID: ${result.resource_id}\n\n")?
-            std.sys.Stdio.write_out("- Work in Worktree. Scope private resources to Resource ID; keep shared resources separate.\n- State/runtime.env: local ports and secrets\n- State/task.md: task notes and PR link\n- State/data/: private data copies\n- State/vagrant/: VAGRANT_DOTFILE_PATH\n- Compose: docker compose -p ${result.resource_id} up -d\n- Inventory: mose wt inspect ${result.worktree}\n")?
+            std.sys.Stdio.write_out("- Work in Worktree. Scope private resources to Resource ID; keep shared resources separate.\n- State/runtime.env: local ports and secrets\n- State/task.md: task notes and PR link\n- State/data/: private data copies\n- Incus: set -c user.mose.resource-id=${result.resource_id} on private instances only\n- Compose: docker compose -p ${result.resource_id} up -d\n- Inventory: mose wt inspect ${result.worktree}\n")?
         }
         0
     }

@@ -43,8 +43,11 @@ fn records(doc: std.json.Value, project: str) -> Vec<Resource> fails { Refused }
 }
 
 fn discover(mut plan: Plan) needs { Docker } {
+    if !Docker.installed() { plan.docker = "not-installed"; return }
+    plan.docker = "available"
     for kind in ["container", "volume"] {
         let refs = Docker.list_project(kind, plan.resource_id) ?? {
+            plan.docker = "unavailable"
             plan.blockers.push("${kind}s-unavailable")
             continue
         }

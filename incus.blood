@@ -1,0 +1,242 @@
+namespace mose
+
+// `issue` is a stable code explaining why removal is refused. Inventory still
+// lists the instance so that a plan can show it instead of hiding it.
+@derive(std.Json, std.Eq)
+struct IncusInstance {
+    name: str, kind: str, resource_id: str,
+    uuid: str, created: str,
+    snapshots: Vec<str> = [], snapshot_created: Vec<str> = [],
+    issue: str = "",
+}
+
+@derive(std.Json, std.Eq)
+struct IncusInventory {
+    status: str = "not-installed",
+    remote: str = "", server: str = "", project: str = "",
+    instances: Vec<IncusInstance> = [],
+}
+
+// Power state stays outside the inventory: starting or stopping an instance
+// must not change an approval.
+struct HostDisk { owner: str, source: str }
+struct IncusReading { inventory: IncusInventory, running: Vec<str> = [], disks: Vec<HostDisk> = [] }
+
+service Incus {
+    fn read() -> IncusReading fails { Refused };
+    fn stop(scope: IncusInventory, item: IncusInstance) fails { Refused };
+    fn delete(scope: IncusInventory, item: IncusInstance) fails { Refused };
+}
+
+layer Incus.Cli: Incus needs { std.sys.Process, std.sys.Fs, std.sys.Env } {
+    fn read() -> IncusReading fails { Refused } {
+        if !cli_present("incus") { return IncusReading { inventory: IncusInventory {} } }
+        let cmd = std.sys.command("incus")
+        cmd.timeout_ns = 10000000000
+        cmd.args = ["remote", "get-default"]
+        let found = std.sys.Process.run(cmd) ?? fail Refused { reason: "incus-remote-unavailable" }
+        let remote = found.stdout.trim()
+        // Incus 6.0 accepts no remote argument here and uses the default remote.
+        cmd.args = ["project", "get-current"]
+        let current = std.sys.Process.run(cmd) ?? fail Refused { reason: "incus-project-unavailable" }
+        let project = current.stdout.trim()
+        if !incus_token(remote) || !incus_token(project) { fail Refused { reason: "incus-scope-unsupported" } }
+        cmd.args = ["query", "--", "$remote:/1.0?project=$project"]
+        let server = std.sys.Process.run(cmd) ?? fail Refused { reason: "incus-server-unavailable" }
+        // `incus list` columns merge profile labels, and its JSON may omit backups.
+        // recursion=2 returns local config, snapshots and backups in one request.
+        // It can hold secrets, so never report the response.
+        cmd.timeout_ns = 30000000000
+        cmd.args = ["query", "--", "$remote:/1.0/instances?project=$project&recursion=2"]
+        let rows = std.sys.Process.run(cmd) ?? fail Refused { reason: "incus-instances-unavailable" }
+        parse_incus(IncusInventory { status: "available", remote, project }, server.stdout, rows.stdout)?
+    }
+
+    fn stop(scope: IncusInventory, item: IncusInstance) fails { Refused } {
+        let cmd = std.sys.command("incus")
+        cmd.timeout_ns = 90000000000
+        cmd.args = ["stop", "--project", scope.project.clone(), "--timeout", "60", "--", "${scope.remote}:${item.name}"]
+        let _ = std.sys.Process.run(cmd) ?? fail Refused { reason: "incus-stop-failed:${item.name}" }
+    }
+
+    fn delete(scope: IncusInventory, item: IncusInstance) fails { Refused } {
+        let cmd = std.sys.command("incus")
+        cmd.timeout_ns = 120000000000
+        // No --force: Incus must refuse an instance that was started again.
+        cmd.args = ["delete", "--project", scope.project.clone(), "--", "${scope.remote}:${item.name}"]
+        let _ = std.sys.Process.run(cmd) ?? fail Refused { reason: "incus-delete-failed:${item.name}" }
+    }
+}
+
+// Remote, project, instance and label text enters CLI arguments and URLs.
+fn incus_token(text: str) -> bool {
+    if text.is_empty() || text.starts_with("-") { return false }
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if !((b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 45 || b == 46 || b == 95) { return false }
+    }
+    true
+}
+
+// Snapshot names are only displayed, so reject just what could alter a terminal.
+fn incus_printable(text: str) -> bool {
+    for i in 0..text.len() { if text.byte(i) < 32 || text.byte(i) == 127 { return false } }
+    !text.is_empty()
+}
+
+fn incus_hex(text: str, len: u64, dashes: bool) -> bool {
+    if text.len() != len { return false }
+    for i in 0..len {
+        let b = text.byte(i)
+        if dashes && (i == 8 || i == 13 || i == 18 || i == 23) { if b != 45 { return false } }
+        else if !std.text.is_ascii_hexdigit(b) { return false }
+    }
+    true
+}
+
+fn incus_label(row: std.json.Value) -> str {
+    let config = row.get("config") ?? return ""
+    field(config, "user.mose.resource-id")
+}
+
+// Incus encodes an empty list as null. A missing key means it was not fetched.
+fn incus_rows(row: std.json.Value, key: str) -> Vec<std.json.Value> fails { Refused } {
+    let value = row.get(key) ?? fail Refused { reason: "incus-response-invalid" }
+    if value.is_null() { return [] }
+    std.json.decode<Vec<std.json.Value>>(value.encode()) ?? fail Refused { reason: "incus-response-invalid" }
+}
+
+fn incus_created(row: std.json.Value) -> str {
+    let created = field(row, "created_at")
+    if created.starts_with("0001-") { return "" }
+    created
+}
+
+// Ready is Running plus a readiness signal from the guest.
+fn incus_running(state: str) -> bool { state == "Running" || state == "Ready" }
+
+fn incus_protected(row: std.json.Value) -> bool {
+    let config = row.get("expanded_config") ?? return true
+    let value = std.text.ascii_lower_str(field(config, "security.protection.delete"))
+    !(value.is_empty() || value == "false" || value == "0" || value == "no" || value == "off")
+}
+
+fn parse_incus_instance(row: std.json.Value) -> IncusInstance fails { Refused } {
+    let kind = field(row, "type")
+    let state = field(row, "status")
+    let item = IncusInstance {
+        name: field(row, "name"), kind: kind.clone(), resource_id: incus_label(row),
+        uuid: field(row.get("config") ?? .Null, "volatile.uuid"), created: incus_created(row),
+    }
+    if !incus_token(item.name) || (kind != "container" && kind != "virtual-machine") {
+        fail Refused { reason: "incus-response-invalid" }
+    }
+    let incomplete = !incus_hex(item.uuid, 36, true) || item.created.is_empty()
+    let foreign = false
+    let backups = incus_rows(row, "backups")?
+    let snapshots = incus_rows(row, "snapshots")?
+    snapshots.sort_by { (a: std.json.Value, b: std.json.Value) -> Ordering => field(a, "name").cmp(field(b, "name")) }
+    for snapshot in snapshots {
+        let name = field(snapshot, "name")
+        if !incus_printable(name) { fail Refused { reason: "incus-response-invalid" } }
+        let created = incus_created(snapshot)
+        if created.is_empty() { incomplete = true }
+        let label = incus_label(snapshot)
+        if !label.is_empty() && label != item.resource_id { foreign = true }
+        item.snapshots.push(name)
+        item.snapshot_created.push(created)
+    }
+    if incomplete { item.issue = "identity-incomplete" }
+    else if foreign { item.issue = "snapshot-owner-mismatch" }
+    else if !backups.is_empty() { item.issue = "server-backups-present" }
+    else if incus_protected(row) { item.issue = "delete-protected" }
+    else if state != "Stopped" && !incus_running(state) { item.issue = "state-unsupported" }
+    item
+}
+
+fn parse_incus(scope: IncusInventory, server: str, text: str) -> IncusReading fails { Refused } {
+    let info = std.json.Value.parse(server) ?? fail Refused { reason: "incus-response-invalid" }
+    let environment = info.get("environment") ?? fail Refused { reason: "incus-server-unverified" }
+    let fingerprint = field(environment, "certificate_fingerprint")
+    if !incus_hex(fingerprint, 64, false) || field(environment, "project") != scope.project { fail Refused { reason: "incus-server-unverified" } }
+    let rows = std.json.decode<Vec<std.json.Value>>(text) ?? fail Refused { reason: "incus-response-invalid" }
+    let uuids = Map.new<str, u64>()
+    let reading = IncusReading { inventory: IncusInventory { server: fingerprint, ..scope.clone() } }
+    for row in rows {
+        // Incus renders unreadable instances and offline cluster members without
+        // config or state. Their label is unknown, so the inventory is incomplete.
+        let config = row.get("config") ?? fail Refused { reason: "incus-instance-unreadable" }
+        let state = row.get("state") ?? fail Refused { reason: "incus-instance-unreadable" }
+        if !config.is_object() || !state.is_object() { fail Refused { reason: "incus-instance-unreadable" } }
+        if field(row, "project") != scope.project { fail Refused { reason: "incus-project-mismatch" } }
+        let uuid = field(config, "volatile.uuid")
+        let n = uuids.get(uuid) ?? 0
+        uuids.insert(uuid.clone(), n + 1)
+        let devices = row.get("expanded_devices") ?? fail Refused { reason: "incus-devices-unreadable" }
+        let .Object { values, .. } = devices else { fail Refused { reason: "incus-devices-unreadable" } }
+        for i in 0..values.len() {
+            let device = values[i]
+            if field(device, "type") != "disk" { continue }
+            let source = field(device, "source")
+            if source.starts_with("/") {
+                reading.disks.push(HostDisk { owner: incus_label(row), source: std.path.normalize(source) })
+            }
+        }
+        if !incus_token(incus_label(row)) { continue }
+        if incus_running(field(row, "status")) { reading.running.push(uuid) }
+        reading.inventory.instances.push(parse_incus_instance(row)?)
+    }
+    for item in mut reading.inventory.instances {
+        if item.issue.is_empty() && (uuids.get(item.uuid) ?? 0) != 1 { item.issue = "identity-duplicated" }
+    }
+    reading.inventory.instances.sort_by { (a: IncusInstance, b: IncusInstance) -> Ordering =>
+        a.name.cmp(b.name)
+    }
+    reading
+}
+
+fn incus_inventory() -> IncusInventory needs { Incus } fails { Refused } {
+    let reading = Incus.read()?
+    reading.inventory.clone()
+}
+
+fn incus_project(all: IncusInventory, id: str) -> IncusInventory {
+    let own = IncusInventory { status: all.status.clone(), remote: all.remote.clone(), server: all.server.clone(), project: all.project.clone() }
+    for item in all.instances { if item.resource_id == id { own.instances.push(item.clone()) } }
+    own
+}
+
+fn incus_for_worktree(plan: Plan) -> IncusInventory needs { Incus } fails { Refused } {
+    let reading = Incus.read()?
+    for disk in reading.disks {
+        if disk.owner != plan.resource_id && (overlaps(disk.source, plan.worktree) || overlaps(disk.source, plan.state)) {
+            fail Refused { reason: "incus-external-bind-mount" }
+        }
+    }
+    incus_project(reading.inventory, plan.resource_id)
+}
+
+// Removing an instance also removes its snapshots. Attached custom volumes stay.
+fn remove_incus(planned: IncusInventory, id: str) needs { Incus } fails { Refused } {
+    if incus_project(Incus.read()?.inventory, id) != planned { fail Refused { reason: "incus-inventory-changed" } }
+    for item in planned.instances {
+        if !item.issue.is_empty() { fail Refused { reason: "incus-instance-blocked:${item.name}:${item.issue}" } }
+    }
+    let before = planned.clone()
+    for item in planned.instances {
+        let now = Incus.read()?
+        if incus_project(now.inventory, id) != before { fail Refused { reason: "incus-inventory-changed" } }
+        let after = before.clone()
+        after.instances = before.instances.slice(1, before.instances.len())
+        if now.running.contains(item.uuid) {
+            Incus.stop(planned, item)?
+            let stopped = incus_project(Incus.read()?.inventory, id)
+            // Incus deletes an ephemeral instance as part of stopping it.
+            if stopped == after { before = after; continue }
+            if stopped != before { fail Refused { reason: "incus-inventory-changed" } }
+        }
+        Incus.delete(planned, item)?
+        before = after
+    }
+    if incus_project(Incus.read()?.inventory, id) != before { fail Refused { reason: "incus-inventory-changed" } }
+}
