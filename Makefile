@@ -2,7 +2,12 @@
 export PATH := $(PATH):$(HOME)/.blood/bin
 
 .PHONY: verify spec harness integration integration-apply
+.PHONY: embed
+embed:
+	sh dev/embed.sh > installer.blood
+
 verify:
+	sh dev/embed.sh | cmp - installer.blood
 	env blood check
 	env blood test
 	env blood lint --dead

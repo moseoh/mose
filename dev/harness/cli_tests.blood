@@ -68,6 +68,15 @@ test "두 별칭에서 수동 등록 없이 작업 트리와 Compose 리소스�
         let _ = std.sys.Process.run(build)?
         assert isolated(home, "git", ["init", "-b", "main", "repo"])?.status == .Code(0)
         assert isolated(home, "git", ["-C", "repo", "-c", "user.name=test", "-c", "user.email=test@example.invalid", "commit", "--allow-empty", "-m", "init"])?.status == .Code(0)
+        let version = isolated(home, exe, ["--version", "--json"])?
+        let number = std.json.Value.parse(version.stdout)?.get("version")?.as_str() ?? ""
+        assert isolated(home, exe, ["--version"])?.stdout.trim() == "mose $number"
+        assert isolated(home, exe, ["--help"])?.stdout.contains("wt list")
+        let help = isolated(home, exe, ["--help", "--json"])?
+        assert (std.json.Value.parse(help.stdout)?.get("help")?.as_str() ?? "").contains("update")
+        assert isolated(home, exe, ["update", "--version", "../bad"])?.status == .Code(2)
+        let same = isolated(home, exe, ["update", "--version", number.clone(), "--json"])?
+        assert same.status == .Code(0) && same.stdout.contains("\"updated\":false")
         let invalid = isolated(home, exe, ["wt", "cleanup-plan", "--json"])?
         assert invalid.status == .Code(2) && invalid.stdout.is_empty() && invalid.stderr.contains("Usage:")
         let first = isolated(home, exe, ["wt", "create", "$home/repo", "--json"])?

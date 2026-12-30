@@ -44,7 +44,7 @@ fn check_names(tests: Vec<Symbol>, mut errors: Vec<str>) {
 
 fn check_effects(item: Symbol, mut errors: Vec<str>) {
     let name = item.name.clone()
-    let adapter = item.kind == "layer" && (name == "mose.Git.Cli" || name == "mose.Docker.Cli" || name == "mose.ComposeIndex.Cli" || name == "mose.Cleanup.Cli" || name == "mose.DependencyInstaller.Local")
+    let adapter = item.kind == "layer" && (name == "mose.Git.Cli" || name == "mose.Releases.GitHub" || name == "mose.Docker.Cli" || name == "mose.ComposeIndex.Cli" || name == "mose.Cleanup.Cli" || name == "mose.DependencyInstaller.Local")
     if item.sig.contains("std.sys.Process") && !adapter {
         errors.push("ARCH001 ${item.file}: $name — 프로세스 실행을 외부 서비스의 구현 레이어로 옮기세요.")
     }
@@ -54,7 +54,7 @@ fn check_effects(item: Symbol, mut errors: Vec<str>) {
 }
 
 fn check_reach(item: Symbol, choices: Vec<Choice>, mut errors: Vec<str>) {
-    let direct = item.name == "mose.list_worktrees" || item.name == "mose.create" || item.name == "mose.inspect" || item.name == "mose.cleanup_plan" || item.name == "mose.delete_worktree"
+    let direct = item.name == "mose.update" || item.name == "mose.list_worktrees" || item.name == "mose.create" || item.name == "mose.inspect" || item.name == "mose.cleanup_plan" || item.name == "mose.delete_worktree"
     for choice in choices { if !direct || choice.depth == 1 { return } }
     let how = if direct { "이 함수를 직접 호출하는" } else { "이 함수에 도달하는" }
     errors.push("SPEC001 ${item.file}: ${item.name} — $how 테스트를 추가하세요. blood test --list ${item.name}")
@@ -87,7 +87,7 @@ fn verify(root: str) -> u8 needs { std.sys.Stdio, std.sys.Process } fails { std.
     let count: u64 = 0
     for item in index.sigs {
         check_effects(item, mut errors)
-        if item.kind != "fn" || item.name == "mose.main" || item.name == "mose.usage" { continue }
+        if item.kind != "fn" || item.name == "mose.main" || item.name == "mose.usage" || item.name == "mose.version" || item.name == "mose.help_text" { continue }
         count = count + 1
         let result = query(root, ["test", "--list", "--all-reaching", item.name.clone()])?
         let listing = std.json.decode<Listing>(result.stdout)?

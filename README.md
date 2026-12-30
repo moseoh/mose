@@ -1,6 +1,27 @@
 # mose
 
-Personal development tools for coding agents. Built and tested with Blood 0.0.26 on macOS.
+Personal development tools for coding agents. Native binaries for Apple Silicon and Linux (x86_64, arm64).
+
+## Install and update
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/moseoh/mose/main/install.sh | sh
+export PATH="$HOME/.local/bin:$PATH"
+mose --help
+mose --version --json
+mose update --check --json
+mose update
+```
+
+Review [install.sh](install.sh) before executing it. It installs the latest stable [release](https://github.com/moseoh/mose/releases/latest) to `~/.local/bin/mose` without sudo or shell profile edits. Requires curl, tar, awk, grep and sha256sum or shasum. To pin a version, use `sh -s -- 0.1.0` instead of `sh` in the pipeline. To switch an installed executable, including a downgrade, use `mose update --version 0.1.0`. A bare update only upgrades. `--check` never installs. For a pinned update, the JSON `latest` field is the requested target.
+
+Self-update runs the embedded installer against the running `mose` path, not a remotely fetched shell script. Both paths pin the download to one tag, check the archive against that release's `SHA256SUMS.txt`, run the staged binary's version check and rename it into place. Checksums detect corruption, not a compromised release publisher. The destination directory must be writable. Git and Docker are needed only for commands using them.
+
+## Releases
+
+Use Conventional Commits on `main`: `fix:` for patch, `feat:` for minor and `feat!:` or a `BREAKING CHANGE:` footer for major. Release Please maintains a release PR with the version, manifest and changelog. Merge that PR to tag and stage a draft. The workflow tests all three native packages before publishing the draft as latest. Retry failed jobs on the same run if the draft is incomplete. Keep Actions PR creation enabled for this repository. Changes to `install.sh` require `make embed`; `make verify` checks the generated copy. Run `sh dev/distribution.sh` after building `./mose` for offline install and update tests.
+
+## Build from source (Blood 0.0.26)
 
 ```sh
 blood check && blood test
