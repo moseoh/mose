@@ -1,0 +1,52 @@
+namespace mose
+
+layer Releases.CheckOnly: Releases {
+    fn latest() -> str { "0.10.0" }
+    fn install(version: str) fails { Refused } { fail Refused { reason: "unexpected write" } }
+}
+
+layer Releases.Pinned: Releases {
+    fn latest() -> str fails { Refused } { fail Refused { reason: "unexpected lookup" } }
+    fn install(version: str) { assert version == "0.1.0" }
+}
+
+test "업데이트 확인은 버전을 숫자로 비교하고 설치하지 않는다" {
+    provide { Releases.CheckOnly } {
+        let result = update("0.9.9", "", true)?
+        assert result.update_available && !result.updated && result.latest == "0.10.0"
+        assert render_update(result, true).contains("\"update_available\":true")
+    }
+}
+
+test "현재 버전이 최신 공개 버전 이상이면 자동으로 재설치하거나 낮추지 않는다" {
+    provide { Releases.CheckOnly } {
+        for current in ["0.10.0", "1.0.0"] {
+            let result = update(current, "", false)?
+            assert !result.update_available && !result.updated
+        }
+    }
+}
+
+test "지정한 버전으로 되돌릴 때 최신 버전을 조회하지 않는다" {
+    provide { Releases.Pinned } {
+        let result = update("1.0.0", "0.1.0", false)?
+        assert result.updated && render_update(result, false).contains("0.1.0")
+    }
+}
+
+test "설치 실패는 업데이트 성공으로 보고하지 않는다" {
+    provide { Releases.CheckOnly } {
+        let failed = try { let _ = update("0.1.0", "", false)?; false } catch { Refused { reason } => reason == "unexpected write" }
+        assert failed
+    }
+}
+
+test "내장 설치기는 버전과 교체 경로를 셸 위치 인자로만 전달받는다" {
+    assert installer_script().trim().ends_with(r#"mose_install "$1" "$2""#)
+}
+
+test "릴리스 버전은 앞자리 영이 없는 세 정수만 허용한다" {
+    for invalid in ["", "1.0", "0.01.0", "1.0.0-rc", "1.0.0/../bad", "-1.0.0", "v1.0.0"] {
+        assert !stable(invalid)
+    }
+}

@@ -1,0 +1,65 @@
+namespace mose
+
+fn version() -> str { "0.1.0" } // x-release-please-version
+
+service Releases {
+    fn latest() -> str fails { Refused };
+    fn install(version: str) fails { Refused };
+}
+
+layer Releases.GitHub: Releases needs { std.sys.Process } {
+    fn latest() -> str fails { Refused } {
+        let cmd = std.sys.command("curl")
+        cmd.args = ["-q", "-fsSL", "--proto", "=https", "--proto-redir", "=https", "--max-time", "30", "-o", "/dev/null", "-w", "%{url_effective}", "https://github.com/moseoh/mose/releases/latest"]
+        let out = std.sys.Process.run(cmd) ?? fail Refused { reason: "Cannot resolve latest release; check curl and GitHub connectivity" }
+        let prefix = "https://github.com/moseoh/mose/releases/tag/v"
+        if !out.stdout.starts_with(prefix) { fail Refused { reason: "No stable release found" } }
+        out.stdout[prefix.len()..out.stdout.len()].clone()
+    }
+    fn install(version: str) fails { Refused } {
+        let path = std.sys.Process.self_path() ?? fail Refused { reason: "Cannot locate the running executable" }
+        let cmd = std.sys.command("/bin/sh")
+        cmd.args = ["-c", installer_script(), "mose-update", version.clone(), path.clone()]
+        let out = std.sys.Process.run_status(cmd) ?? fail Refused { reason: "Cannot run installer" }
+        if out.status != .Code(0) { fail Refused { reason: "Update failed: ${out.stderr.trim()}" } }
+    }
+}
+
+fn stable(value: str) -> bool {
+    let parts = value.split(".")
+    if parts.len() != 3 { return false }
+    for part in parts {
+        if part.is_empty() || (part.len() > 1 && part.starts_with("0")) { return false }
+        for i in 0..part.len() { if !std.text.is_ascii_digit(part.byte(i)) { return false } }
+    }
+    true
+}
+
+fn newer(target: str, current: str) -> bool {
+    let a = target.split(".")
+    let b = current.split(".")
+    for i in 0..3 {
+        if a[i].len() != b[i].len() { return a[i].len() > b[i].len() }
+        if a[i] != b[i] { return a[i] > b[i] }
+    }
+    false
+}
+
+@derive(std.Json)
+struct Update { current: str, latest: str, update_available: bool, updated: bool }
+
+fn update(current: str, pinned: str, check: bool) -> Update needs { Releases } fails { Refused } {
+    let target = if pinned.is_empty() { Releases.latest()? } else { pinned.clone() }
+    if !stable(target) { fail Refused { reason: "Expected a stable release X.Y.Z" } }
+    let available = newer(target, current)
+    let apply = !check && (available || (!pinned.is_empty() && current != target))
+    if apply { Releases.install(target)? }
+    Update { current: current.clone(), latest: target.clone(), update_available: available, updated: apply }
+}
+
+fn render_update(result: Update, json: bool) -> str {
+    if json { return std.json.encode(result) }
+    if result.updated { return "Updated mose ${result.current} -> ${result.latest}" }
+    if result.update_available { return "Available: mose ${result.current} -> ${result.latest}. Run mose update." }
+    "mose ${result.current} is up to date."
+}

@@ -1,0 +1,68 @@
+name: Distribution
+on:
+  pull_request:
+  workflow_call:
+    inputs:
+      tag:
+        required: true
+        type: string
+      sha:
+        required: true
+        type: string
+permissions:
+  contents: read
+jobs:
+  build:
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-26
+            platform: macos-arm64
+          - runner: ubuntu-24.04
+            platform: linux-x86_64
+          - runner: ubuntu-24.04-arm
+            platform: linux-arm64
+    runs-on: ${{ matrix.runner }}
+    env:
+      PLATFORM: ${{ matrix.platform }}
+      TAG: ${{ inputs.tag }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ inputs.sha || github.sha }}
+          persist-credentials: false
+      - if: matrix.platform != 'linux-arm64'
+        uses: anomalyco/blood/.github/actions/setup-blood@5e39bf1df33b6f948a10ad29dc8060682bf0233d # v0.0.26
+        with:
+          cache: 'false'
+      - name: Install pinned ARM64 toolchain (not yet supported by setup-blood)
+        if: matrix.platform == 'linux-arm64'
+        working-directory: ${{ runner.temp }}
+        run: |
+          curl -fsSL https://github.com/anomalyco/blood/releases/download/v0.0.26/blood-0.0.26-linux-arm64.tar.gz -o blood.tar.gz
+          echo '5dfb7513c951b806aa32caf6c2bfedefd07e509571634624f5f27062ad219870  blood.tar.gz' | sha256sum -c -
+          mkdir toolchain
+          tar -xzf blood.tar.gz -C toolchain
+          echo "$RUNNER_TEMP/toolchain" >> "$GITHUB_PATH"
+      - if: matrix.platform == 'linux-x86_64' && inputs.tag != ''
+        run: make verify
+      - name: Test release binary and package it
+        run: |
+          blood build --release -o mose
+          sh dev/distribution.sh
+          version=$(<version.txt)
+          test "$(./mose --version)" = "mose $version"
+          if [ -n "$TAG" ]; then
+            test "$TAG" = "v$version"
+            test "$(jq -r '.["."]' .release-please-manifest.json)" = "$version"
+          fi
+          tar -czf "mose-$PLATFORM.tar.gz" mose
+      - if: inputs.tag != ''
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: mose-${{ matrix.platform }}
+          path: mose-${{ matrix.platform }}.tar.gz
+          if-no-files-found: error
+          overwrite: true
