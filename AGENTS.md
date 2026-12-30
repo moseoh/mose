@@ -18,5 +18,5 @@
 
 - `needs`는 필요한 서비스만 선언한다. Git·Docker·의존성 설치는 각각 `Git`, `Docker`, `DependencyInstaller`로 표현하고 실행 방식은 레이어에 둔다. 표준 시계·난수·파일 서비스는 그대로 활용한다.
 - 업무 함수는 결과나 구별 가능한 실패를 반환하고 CLI가 텍스트·JSON·종료 코드로 변환한다. 새 명령은 기본 텍스트와 마지막 인자 `--json`을 모두 지원한다. 진단은 stderr로 보낸다.
-- 새 명령을 추가할 때 `dev/harness/main.blood`의 직접 검증 대상과 `dev/harness/cli_tests.blood`의 실행 사례도 갱신한다. 기계 검증 범위와 예외는 [검증 계약](dev/harness/README.md)을 따른다.
+- 새 명령은 `dev/harness/main.blood`의 직접 검증 대상과 `dev/harness/help_tests.blood`의 `covered`에 등록한다. 텍스트와 JSON에서 같은 결정을 내릴 수 있도록 필수 사실과 안전 정보를 `parity_tests.blood` 등에서 검증한다. 기계 검증 범위와 예외는 [검증 계약](dev/harness/README.md)을 따른다.
 - 리소스 소유권이 불명확하면 작업을 보류한다. 정리는 계획과 승인을 분리하며, 실패 시 재시도에 필요한 State를 보존한다. 비밀값은 결과와 진단에서 제외한다.

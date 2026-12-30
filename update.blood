@@ -61,5 +61,6 @@ fn render_update(result: Update, json: bool) -> str {
     if json { return std.json.encode(result) }
     if result.updated { return "Updated mose ${result.current} -> ${result.latest}" }
     if result.update_available { return "Available: mose ${result.current} -> ${result.latest}. Run mose update." }
+    if result.current != result.latest { return "mose ${result.current} is newer than the latest release ${result.latest}." }
     "mose ${result.current} is up to date."
 }

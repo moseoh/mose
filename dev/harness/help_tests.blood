@@ -4,7 +4,7 @@ namespace harness
 struct HelpOption { name: str, required: bool, repeatable: bool }
 @derive(std.Json)
 struct HelpPage {
-    command: str, description: str, usage: str, subcommands: Vec<str>,
+    command: str, description: str, usage: str, subcommands: Vec<str>, safety: str,
     examples: Vec<str>, options: Vec<HelpOption>, requires_approval: bool,
 }
 @derive(std.Json)
@@ -50,6 +50,7 @@ exit 1
             short.push("-h")
             let detail = help_output(home, exe, short)?
             assert detail.contains(page.usage) && detail.contains(page.description)
+            if !page.safety.is_empty() { assert detail.contains(page.safety) }
             for child in page.subcommands {
                 assert detail.contains(child) && linked.insert("${page.command} $child")
             }
@@ -74,7 +75,15 @@ exit 1
                 assert help_output(home, exe, args)? == single
             }
         }
-        for name in ["mose", "mose wt", "mose update", "mose wt list", "mose wt create", "mose wt inspect", "mose wt cleanup-plan", "mose wt delete"] {
+        // Extend this list together with the command's text/JSON execution cases.
+        let covered: Vec<str> = ["mose", "mose wt", "mose update", "mose wt list", "mose wt create", "mose wt inspect", "mose wt cleanup-plan", "mose wt delete"]
+        for page in pages {
+            if !covered.contains(page.command) {
+                std.sys.Stdio.eprintln("CLI001 ${page.command}: add text and JSON execution cases and register the command in covered")
+                assert false
+            }
+        }
+        for name in covered {
             assert names.contains(name)
         }
         for name in names.items_view() { assert name == "mose" || linked.contains(name) }
