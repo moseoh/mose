@@ -1,0 +1,53 @@
+namespace harness
+
+fn incus_fixture(home: str, id: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str("$home/bin/incus"), .CreateNew, 448u32)?
+    defer std.sys.Fs.close(move fd)?
+    let script = r#"#!/bin/sh
+case "$*" in
+  'remote get-default') echo local ;;
+  'project get-current') echo default ;;
+  'query -- local:/1.0?project=default')
+    echo '{"environment":{"project":"default","certificate_fingerprint":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}}' ;;
+  'query -- local:/1.0/instances?project=default&recursion=2')
+    if test -f removed; then echo '[]'; exit; fi
+    snapshot=initial
+    if test -f replaced; then snapshot=late; fi
+    printf '[{"name":"dev","type":"virtual-machine","project":"default","status":"Stopped","created_at":"2026-01-01T00:00:00Z","config":{"user.mose.resource-id":"RESOURCE","volatile.uuid":"00000000-0000-4000-8000-000000000001"},"expanded_config":{},"expanded_devices":{},"state":{},"backups":null,"snapshots":[{"name":"%s","created_at":"2026-01-02T00:00:00Z"}]}]\n' "$snapshot" ;;
+  'delete --project default -- local:dev') touch removed ;;
+  *) exit 1 ;;
+esac
+"#
+    std.sys.Fs.write_all(fd, script.replace("RESOURCE", id))?
+}
+
+test "엔진 없이도 작업을 정리하고 Incus 스냅샷이 바뀌면 다시 승인받는다" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move tmp)?
+        let home = tmp.path()
+        let exe = build_cli(home)?
+        local_repository(home)?
+        for engine in ["none", "incus"] {
+            let first = isolated(home, exe, ["wt", "create", "$home/repo", "--json"])?
+            let task = std.json.decode<Created>(first.stdout)?
+            if engine == "incus" { incus_fixture(home, task.resource_id)? }
+            let args: Vec<str> = ["wt", "cleanup-plan", task.worktree.clone(), "--json"]
+            let preview = isolated(home, exe, args)?
+            assert preview.status == .Code(0)
+            let token = std.json.decode<Inventory>(preview.stdout)?.approval
+            if engine == "incus" {
+                assert preview.stdout.contains("initial")
+                std.sys.write_text("$home/replaced", "yes")?
+                let stale = isolated(home, exe, ["wt", "delete", task.worktree.clone(), "--approve", token.clone()])?
+                assert stale.status == .Code(1) && !std.sys.Fs.exists("$home/removed")? && std.sys.Fs.exists(task.worktree)?
+                let changed = isolated(home, exe, args)?
+                assert changed.stdout.contains("late")
+                token = std.json.decode<Inventory>(changed.stdout)?.approval
+            }
+            let result = isolated(home, exe, ["wt", "delete", task.worktree.clone(), "--approve", token.clone(), "--json"])?
+            assert result.status == .Code(0) && !std.sys.Fs.exists(task.worktree)? && !std.sys.Fs.exists(task.state)?
+            assert std.sys.Fs.exists("$home/removed")? == (engine == "incus")
+        }
+    }
+}

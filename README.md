@@ -15,7 +15,7 @@ mose update
 
 Review [install.sh](install.sh) before executing it. It installs the latest stable [release](https://github.com/moseoh/mose/releases/latest) to `~/.local/bin/mose` without sudo or shell profile edits. Requires curl, tar, awk, grep and sha256sum or shasum. To pin a version, use `sh -s -- 0.1.0` instead of `sh` in the pipeline. To switch an installed executable, including a downgrade, use `mose update --version 0.1.0`. A bare update only upgrades. `--check` never installs. For a pinned update, the JSON `latest` field is the requested target.
 
-Self-update runs the embedded installer against the running `mose` path, not a remotely fetched shell script. Both paths pin the download to one tag, check the archive against that release's `SHA256SUMS.txt`, run the staged binary's version check and rename it into place. Checksums detect corruption, not a compromised release publisher. The destination directory must be writable. Git and Docker are needed only for commands using them.
+Self-update runs the embedded installer against the running `mose` path, not a remotely fetched shell script. Both paths pin the download to one tag, check the archive against that release's `SHA256SUMS.txt`, run the staged binary's version check and rename it into place. Checksums detect corruption, not a compromised release publisher. The destination directory must be writable. Worktree creation and cleanup require Git. Docker and Incus are optional.
 
 ## Discover commands
 
@@ -71,7 +71,7 @@ Run from any directory to list managed paths across all repositories under `~/.w
 
 - `paired`: the State marker and both Git pointers agree and HEAD names a branch. `detached`: those links agree but HEAD is a commit ID.
 - `worktree-only` / `state-only`: only one of the two managed directories exists. An external checkout can also have State only here. `unverified`: both directories exist but the links or HEAD could not be verified.
-- `CTR` and `VOL` are Compose label counts in the current Docker context, including stopped containers. Two bulk queries cover all tasks. An unavailable count is `?` (`null` in JSON) with a warning, not zero. The list still succeeds when Docker is offline.
+- `CTR` and `VOL` are Compose label counts in the current Docker context, including stopped containers. Two bulk queries cover all tasks. `VM`, `CT` and `SNAP` count Incus virtual machines, system containers and snapshots. All tasks share one Incus inventory. A missing or unavailable engine yields `?` (`null` in JSON), not zero. Check `docker`, `incus` and `warnings` to distinguish these states. Listing still works offline.
 
 This is not a dirty-file or deletion safety check. Use `wt inspect` for individual resource identities and `wt cleanup-plan` before considering deletion.
 
@@ -84,7 +84,7 @@ This is not a dirty-file or deletion safety check. Use `wt inspect` for individu
 
 Use only with trusted repositories: Git hooks and package install scripts can execute. Requires Git, an absolute `HOME`, and a repository root. With `origin`, fetches and fast-forwards the main checkout to `worktree.baseBranch` or the remote default branch. Without `origin`, uses the configured local base or current branch. Refuses dirty main checkouts, local-only base commits and concurrent preparation.
 
-Creates `work/<timestamp>-<nonce>` and a separate State directory with `.worktree.json`, `data/` and `vagrant/`. A root lockfile triggers Bun, pnpm or npm installation, in that order. Installation failure warns on stderr and leaves the worktree usable.
+Creates `work/<timestamp>-<nonce>` and a separate State directory with `.worktree.json` and `data/`. A root lockfile triggers Bun, pnpm or npm installation, in that order. Installation failure warns on stderr and leaves the worktree usable.
 
 Pass an existing linked checkout root to resume without fetching, switching branches or reinstalling. For unmanaged linked checkouts the State name includes a path hash; `inspect` and `cleanup-plan` only accept managed paths. If State setup fails after Git creation, retry with the linked checkout path, not the main checkout.
 
@@ -102,6 +102,10 @@ mose wt cleanup-plan "$worktree" --json
 
 Both commands are read-only. They discover running and stopped containers and volumes by the exact `com.docker.compose.project` label in the current Docker context. Each result is inspected again to verify its ID, kind and project. `resources` includes the name, engine and creation time. A volume name is not an immutable ID. Unlabelled or differently labelled resources cannot be discovered this way. Keep shared resources outside the task project.
 
+For a private Incus container or VM, set `-c user.mose.resource-id="$resource_id"` at launch. Only an exact instance-local setting counts, not a profile or name prefix. Use the same default remote and current project throughout the task. Inspect and cleanup enumerate only this scope. Use credentials that can see instance configuration and all snapshots. A different project, a hidden label or a missing CLI can leave resources behind.
+
+`inspect` and `cleanup-plan` skip an engine if its CLI is absent from PATH. If installed, it must be reachable. Start it or correct the connection and permissions before retrying. There is no automatic startup, skip flag or registration file. Historical records still require verification.
+
 ## `wt cleanup-plan <absolute-worktree-path> [--keep-volume NAME]... [--json]`
 
 Runs the same discovery as `inspect`, checks Git and State, and lists what `delete` would remove or keep. **Never treat a successful exit or an empty list as permission to delete.** Review the list and obtain approval separately. A blocked plan has an empty `approval`.
@@ -109,7 +113,8 @@ Runs the same discovery as `inspect`, checks Git and State, and lists what `dele
 - Expects a linked Git worktree at `~/.worktree/<owner>/<repo>/<task>` and a matching `~/.worktree-state/<owner>/<repo>/<task>`. Pass the exact path without a trailing slash. Checks `.worktree.json` (`worktree`, `gitDir`) against both Git pointer files.
 - Derives `resource_id` from the task name and the first eight hex digits of the SHA-256 of the absolute State path. Reads nested `container_id` strings from `resources.json` only when its root `resource_id` matches. Records are claims, not proof of ownership.
 - Reports `recorded_containers` and `recorded_volumes` separately from `compose_containers` (including stopped containers) and `compose_volumes` found by exact Compose project label in the current Docker context. A failed Docker query, mismatched identity or unmatched historical record adds blockers. Historical `mose_docker_v1` entries are compared with live identities. Check the active context and shared use manually.
-- `inspect` flags nonempty or unavailable State `data/` and `vagrant/` directories. `cleanup-plan` refuses nonempty directories, symlinks and unexpected State entries (including historical `resources.json` files: preserve them separately). Neither command writes the manifest. Live VMs and snapshots are outside the scope of discovery.
+- `inspect` flags nonempty or inaccessible State `data/` and legacy `vagrant/` directories. New State directories omit `vagrant/`. `cleanup-plan` refuses nonempty directories, symlinks and unexpected State entries (including historical `resources.json` files: preserve them separately). Neither command writes the manifest.
+- Review `incus.instances` and their snapshots. Cleanup checks server fingerprint, project, UUID and creation times. Protected instances, server backups, conflicting snapshot labels, missing identity or another instance's detected host disk overlapping the worktree or State block approval.
 
 Parsers previously relying on implicit JSON must now pass `--json` for the same single JSON object on stdout. Exit `0` means inspection completed (check `review`), `1` indicates blockers or execution failure, `2` indicates incorrect usage. `approval_required` is always true.
 
@@ -126,5 +131,6 @@ mose wt delete "$worktree" --keep-volume "${resource_id}_db" --approve '<approve
 - Run outside the target checkout. Verify the current Docker context and stop other activity in the worktree. The token is a plan fingerprint, not authentication. `delete` takes the same repository lock as `create`, recomputes the plan and refuses changes. Do not pipe plan output directly to `delete`.
 - Only Compose containers with a service label and a working directory inside the checkout are eligible. They are stopped and removed by full ID, without force or `-v`. Docker networks, images and external bind sources are not removed.
 - A volume must have the exact `<resource_id>_<com.docker.compose.volume>` name, the project label, the local driver without custom options and no other container users (including stopped containers). Other names, shared volumes and explicit exceptions are preserved. Docker cannot identify all external consumers or distinguish a custom resource that mimics all these labels. Explicitly keep any volume needed later. Avoid concurrent Docker changes: inspect and removal are separate operations.
-- The main checkout and Git branches are preserved. Dirty, locked or unreferenced checkouts block removal. Only root ignored `node_modules/`, `dist/`, `coverage/` and `.DS_Store` are treated as disposable. State cleanup is limited to the owner marker, `task.md`, `runtime.env` and empty `data/` and `vagrant/` directories.
-- Docker operations are not transactional. On failure, some resources may already be gone. Git and State removal only start after Docker verification. Resolve the issue, run `cleanup-plan` again and get fresh approval. If final State cleanup fails after Git removal, inspect the remaining State manually.
+- Incus instances are stopped without force and deleted with **all their snapshots**. Attached custom storage volumes are not removed. Stop concurrent updates: Incus addresses instances by name, and verification and deletion are separate operations.
+- The main checkout and Git branches are preserved. Modified tracked files, non-ignored untracked files, locked or unreferenced checkouts block removal. **All Git-ignored paths are disposable**, including local `.env` files. The `generated` array lists ignored paths as reported by Git. The token covers that list, not file contents or changes within a listed directory. State cleanup is limited to the owner marker, `task.md`, `runtime.env` and empty `data/` and `vagrant/` directories.
+- Engine operations are not transactional. On failure, some resources may already be gone. Git and State removal only start after engine verification. Resolve the issue, run `cleanup-plan` again and get fresh approval. If final State cleanup fails after Git removal, inspect the remaining State manually.

@@ -8,9 +8,10 @@
 | SPEC002 | 테스트 제목에 한글 완성형 음절이 있다. | `blood map --kind test --all` |
 | SPEC003 | 프로젝트 접두사와 양쪽 공백을 제외한 명세명이 중복되지 않는다. | 같은 목록 |
 | SPEC004 | 현재 환경에서 제외된 테스트가 없다. | `blood test --list`의 `exclusions` |
-| ARCH001 | `std.sys.Process`가 선언된 시그니처는 `Releases.GitHub`, `Git.Cli`, `Docker.Cli`, `ComposeIndex.Cli`, `Cleanup.Cli`, `DependencyInstaller.Local` 레이어에 한정한다. | `blood map --sig --all` |
+| ARCH001 | `std.sys.Process`가 선언된 시그니처는 `Releases.GitHub`, `Git.Cli`, `Docker.Cli`, `Incus.Cli`, `ComposeIndex.Cli`, `Cleanup.Cli`, `DependencyInstaller.Local` 레이어에 한정한다. | `blood map --sig --all` |
 | ARCH002 | `std.sys.Stdio`는 `main`, `usage`, 설치 경고를 출력하는 `DependencyInstaller.Local`에서만 허용한다. | 같은 목록 |
-| 도움말 계약 | `--help-all --json`에 있는 각 경로를 실행한다. 상위 명령에서 찾을 수 있어야 하며 `-h`, `--help`, 별칭, 개별 JSON이 전체 명세와 일치해야 한다. 필수 승인, 반복 볼륨 옵션, 예시를 확인한다. 도움말 조회 중 Git, Docker, curl 호출은 실패로 처리한다. | `help_tests.blood`에서 임시 HOME과 호출 감지용 실행 파일 사용 |
+| 도움말 계약 | `--help-all --json`에 있는 각 경로를 실행한다. 상위 명령에서 찾을 수 있어야 하며 `-h`, `--help`, 별칭, 개별 JSON이 전체 명세와 일치해야 한다. 필수 승인, 반복 볼륨 옵션, 예시를 확인한다. 도움말 조회 중 Git, Docker, Incus, curl 호출은 실패로 처리한다. | `help_tests.blood`에서 임시 HOME과 호출 감지용 실행 파일 사용 |
+| 엔진 계약 | 격리한 PATH에서 엔진이 없을 때 정리가 가능하고 실행할 수 없는 엔진이 있으면 승인이 차단된다. Incus 스냅샷이 바뀌면 기존 승인으로 삭제되지 않는다. | `cli_tests.blood`, `engine_tests.blood`의 임시 Git 저장소와 엔진 대역 |
 | CLI 계약 | `wt`와 `worktree` 양쪽에서 `list`, `create`, `inspect`, `cleanup-plan`의 텍스트 및 JSON 결과, 재진입 식별자와 승인 여부를 확인한다. Docker 대역으로 Compose 필터와 자동 탐색, `delete`의 승인값 검증·볼륨 보존·중간 실패와 재시도를 확인한다. | 임시 HOME과 Git 저장소에서 빌드한 바이너리 실행 |
 
 컴파일러 질의에 `--json`을 붙인다. 관련 테스트가 없다는 명시적인 응답은 SPEC001 위반이다. 질의 실패·목록 누락·JSON 해석 오류도 검증 실패로 처리한다. `make spec`은 제품의 명세만 출력한다.

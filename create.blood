@@ -21,6 +21,7 @@ layer Git.Cli: Git needs { std.sys.Process } {
             std.sys.Nonzero { output } => fail Refused { reason: "git ${args[0]} failed: ${output.stderr.trim()}" },
             _ => fail Refused { reason: "Cannot run git ${args[0]}" },
         }
+        if args.contains("-z") { return out.stdout.clone() }
         out.stdout.trim()
     }
 }
@@ -138,7 +139,6 @@ fn prepare_state(tree: str, state: str, dir: str) needs { std.sys.Fs } fails { R
         std.sys.Fs.write_all(fd, "${std.json.encode(owner)}\n")?
     }
     ensure_dir("$state/data")?
-    ensure_dir("$state/vagrant")?
 }
 
 service DependencyInstaller {

@@ -1,0 +1,310 @@
+namespace mose
+
+layer Incus.Absent: Incus {
+    fn read() -> IncusReading { IncusReading { inventory: IncusInventory {} } }
+    fn stop(scope: IncusInventory, item: IncusInstance) fails { Refused } { fail Refused { reason: "incus-not-installed" } }
+    fn delete(scope: IncusInventory, item: IncusInstance) fails { Refused } { fail Refused { reason: "incus-not-installed" } }
+}
+
+// Answers the exact argv that Incus.Cli sends. Each instance is one file, so
+// a test can change the engine between two calls and read back what survived.
+layer IncusEngine.Fake: std.sys.Process needs { std.sys.Fs } {
+    fn run_status(cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
+        let call = std.text.join(cmd.args, " ")
+        std.sys.write_text("/fake/log", "${std.sys.Fs.read_text("/fake/log") ?? ""}$call\n")?
+        let answer = std.sys.Output { status: .Code(0), stdout: "", stderr: "" }
+        let verb = if call == "query -- lab:/1.0/instances?project=work&recursion=2" { "instances" } else { cmd.args[0].clone() }
+        if cmd.program != "incus" || cmd.timeout_ns == 0 || std.sys.Fs.exists("/fake/fail/$verb")? {
+            answer.status = .Code(1)
+            answer.stderr = "token=engine-secret"
+            return answer
+        }
+        if call == "remote get-default" { answer.stdout = "lab\n" }
+        else if call == "project get-current" { answer.stdout = "work\n" }
+        else if call == "query -- lab:/1.0?project=work" { answer.stdout = std.sys.Fs.read_text("/fake/server") ?? "" }
+        else if verb == "instances" {
+            let rows: Vec<str> = []
+            for entry in std.sys.Fs.list("/fake/rows")? { rows.push(std.sys.Fs.read_text("/fake/rows/${entry.name}") ?? "") }
+            answer.stdout = "[${std.text.join(rows, ",")}]"
+        } else if call.starts_with("stop --project work --timeout 60 -- lab:") || call.starts_with("delete --project work -- lab:") {
+            let path = "/fake/rows/${cmd.args[cmd.args.len() - 1].replace("lab:", "")}"
+            let row = std.sys.Fs.read_text(path) ?? ""
+            let running = !row.contains("\"project\":\"work\",\"status\":\"Stopped\"")
+            if row.is_empty() || (cmd.args[0] == "delete") == running { answer.status = .Code(1) }
+            else if running && !row.contains("\"ephemeral\":true") { std.sys.write_text(path, row.replace("Running", "Stopped"))? }
+            else { std.sys.Fs.remove_os(std.path.OsPath.from_str(path))? }
+            if std.sys.Fs.exists("/fake/late")? { std.sys.write_text("/fake/rows/late", std.sys.Fs.read_text("/fake/late") ?? "")? }
+        } else { answer.status = .Code(2) }
+        answer
+    }
+    fn self_path() -> str { "/fake/mose" }
+    fn pid() -> u32 { 1 }
+    fn kill(pid: u64, sig: i32) {}
+    fn ignore_sigpipe() {}
+    fn exit(code: u8) {}
+}
+
+layer IncusPath.Fake: std.sys.Env {
+    fn var(name: str) -> Option<str> { if name == "PATH" { .Some("/fake/bin") } else { .None } }
+    fn var_bytes(name: str) -> Option<std.bytes.Bytes> { .None }
+    fn vars_bytes() -> Vec<std.sys.EnvEntryBytes> { [] }
+    fn arg(i: u64) -> Option<str> { .None }
+    fn arg_bytes(i: u64) -> Option<std.bytes.Bytes> { .None }
+    fn hostname() -> str { "test" }
+}
+
+fn incus_uuid(n: u64) -> str { "00000000-0000-4000-8000-00000000000$n" }
+
+fn incus_row(name: str, label: str, n: u64) -> str {
+    r#"{"name":"NAME","type":"container","project":"work","status":"Stopped","created_at":"2026-01-02T03:04:05Z","config":{"user.mose.resource-id":"LABEL","volatile.uuid":"UUID","environment.TOKEN":"instance-secret"},"expanded_config":{},"expanded_devices":{},"state":{"status":"Stopped"},"backups":null,"snapshots":null}"#
+        .replace("NAME", name).replace("LABEL", label).replace("UUID", incus_uuid(n))
+}
+
+fn incus_put(name: str, row: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.write_text("/fake/rows/$name", row)?
+}
+
+fn incus_engine() needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("/fake/bin")?
+    std.sys.Fs.make_dir_all("/fake/rows")?
+    std.sys.Fs.make_dir_all("/fake/fail")?
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str("/fake/bin/incus"), .CreateNew, 448u32)?
+    std.sys.Fs.close(move fd)?
+    incus_server("a")?
+}
+
+fn incus_server(digit: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.write_text("/fake/server", "{\"config\":{\"oidc.secret\":\"server-secret\"},\"environment\":{\"project\":\"work\",\"certificate_fingerprint\":\"${std.text.repeat(digit, 64)}\"}}")?
+}
+
+fn incus_refusal() -> str needs { Incus } {
+    try { let _ = incus_inventory()?; "" } catch { Refused { reason } => reason.clone() }
+}
+
+fn incus_removal(planned: IncusInventory) -> str needs { Incus } {
+    try { remove_incus(planned, "wt-task")?; "" } catch { Refused { reason } => reason.clone() }
+}
+
+fn incus_changes() -> str needs { std.sys.Fs } {
+    let calls: Vec<str> = []
+    for line in (std.sys.Fs.read_text("/fake/log") ?? "").lines() {
+        if line.starts_with("stop") || line.starts_with("delete") { calls.push(line.clone()) }
+    }
+    std.text.join(calls, "\n")
+}
+
+test "다른 Incus 인스턴스가 작업 디렉터리를 연결하면 정리를 차단한다" {
+    provide { std.sys.MemFs, IncusPath.Fake, IncusEngine.Fake, Incus.Cli, Docker.Absent } {
+        incus_engine()?
+        listed_fixture()?
+        let tree = "/home/.worktree/org/repo/paired"
+        let row = incus_row("shared", "", 1)
+        incus_put("shared", row.replace("\"expanded_devices\":{}", r#""expanded_devices":{"shared":{"type":"disk","source":"/home/.worktree/org/repo/paired/build"}}"#))?
+        let plan = inspect("/home", tree)
+        assert plan.blockers.contains("incus-external-bind-mount")
+        assert !render_plan(plan, true).contains("instance-secret")
+        incus_put("shared", row)?
+        assert inspect("/home", tree).blockers.is_empty()
+    }
+}
+
+test "목록과 상세 조회에 작업 전용 VM과 스냅샷만 표시한다" {
+    provide { std.sys.MemFs, IncusPath.Fake, IncusEngine.Fake, Incus.Cli, Docker.Absent, ComposeIndex.Fixture } {
+        incus_engine()?
+        listed_fixture()?
+        let id = resource_id("/home/.worktree-state/org/repo/paired", "paired")
+        let row = incus_row("vm", id, 1).replace("container", "virtual-machine")
+        incus_put("vm", row.replace("\"snapshots\":null", r#""snapshots":[{"name":"before","created_at":"2026-01-02T04:00:00Z"}]"#))?
+        incus_put("other", incus_row("other", "another", 2))?
+        let report = list_worktrees("/home")?
+        let task = report.worktrees[0]
+        assert task.incus_vms == .Some(1) && task.incus_containers == .Some(0) && task.incus_snapshots == .Some(1)
+        let plan = inspect("/home", task.worktree)
+        assert plan.blockers.is_empty() && plan.incus.instances.len() == 1
+        assert render_plan(plan, false).contains("vm/before") && !render_plan(plan, true).contains("instance-secret")
+    }
+}
+
+test "Incus가 설치되지 않은 환경에서는 빈 목록을 반환하고 정리도 성공한다" {
+    provide { Incus.Absent } {
+        let all = incus_inventory()?
+        assert all == IncusInventory {} && all.status == "not-installed"
+        remove_incus(incus_project(all, "wt-task"), "wt-task")?
+    }
+    provide { std.sys.MemFs, IncusPath.Fake, IncusEngine.Fake, Incus.Cli } {
+        std.sys.Fs.make_dir_all("/fake")?
+        assert incus_inventory()? == IncusInventory {}
+        assert !std.sys.Fs.exists("/fake/log")?
+    }
+}
+
+test "설치된 Incus의 원격 설정이나 프로젝트나 서버나 인스턴스를 조회하지 못하면 비밀값 없이 실패한다" {
+    provide { std.sys.MemFs, IncusPath.Fake, IncusEngine.Fake, Incus.Cli } {
+        incus_engine()?
+        for (verb, reason) in [("remote", "incus-remote-unavailable"), ("project", "incus-project-unavailable"), ("query", "incus-server-unavailable"), ("instances", "incus-instances-unavailable")] {
+            std.sys.write_text("/fake/fail/$verb", "")?
+            assert incus_refusal() == reason
+            std.sys.Fs.remove_os(std.path.OsPath.from_str("/fake/fail/$verb"))?
+        }
+        assert incus_refusal() == ""
+    }
+}
+
+test "Incus 목록은 현재 프로젝트에서 라벨이 있는 모든 작업의 인스턴스와 스냅샷을 한 번의 조회로 정렬해 보여 준다" {
+    provide { std.sys.MemFs, IncusPath.Fake, IncusEngine.Fake, Incus.Cli } {
+        incus_engine()?
+        let snapshots = r#""snapshots":[{"name":"b","created_at":"2026-01-04T00:00:00Z","config":{}},{"name":"a","created_at":"2026-01-03T00:00:00Z","config":{"user.mose.resource-id":"wt-task"}}]"#
+        incus_put("z", incus_row("vm", "wt-task", 1).replace("\"container\"", "\"virtual-machine\"").replace("\"snapshots\":null", snapshots))?
+        incus_put("y", incus_row("app", "wt-other", 2))?
+        let all = incus_inventory()?
+        assert all.status == "available" && all.remote == "lab" && all.project == "work" && all.server == std.text.repeat("a", 64)
+        assert all.instances.len() == 2 && all.instances[0].name == "app" && all.instances[0].kind == "container"
+        let own = incus_project(all, "wt-task")
+        assert own.server == all.server && own.project == "work" && own.instances.len() == 1
+        let vm = own.instances[0]
+        assert vm.kind == "virtual-machine" && vm.uuid == incus_uuid(1) && vm.created == "2026-01-02T03:04:05Z"
+        assert vm.snapshots == ["a", "b"] && vm.snapshot_created == ["2026-01-03T00:00:00Z", "2026-01-04T00:00:00Z"]
+        assert vm.issue == "" && !std.json.encode(all).contains("secret")
+        assert std.sys.Fs.read_text("/fake/log")? == "remote get-default\nproject get-current\nquery -- lab:/1.0?project=work\nquery -- lab:/1.0/instances?project=work&recursion=2\n"
+    }
+}
+
+test "Incus 프로필에서 상속한 라벨이나 비슷한 이름만으로는 소유권을 인정하지 않는다" {
+    provide { std.sys.MemFs, IncusPath.Fake, IncusEngine.Fake, Incus.Cli } {
+        incus_engine()?
+        incus_put("wt-task", incus_row("wt-task", "", 1).replace("\"expanded_config\":{}", "\"expanded_config\":{\"user.mose.resource-id\":\"wt-task\"}"))?
+        incus_put("near", incus_row("near", "wt-task-2", 2))?
+        incus_put("typo", incus_row("typo", "wt-task", 3).replace("user.mose.resource-id", "user.mose.resource_id"))?
+        let all = incus_inventory()?
+        assert all.instances.len() == 1 && all.instances[0].name == "near"
+        assert incus_project(all, "wt-task").instances.is_empty()
+    }
+}
+
+test "Incus 인스턴스의 설정이나 서버 신원을 확인할 수 없으면 목록이 완전하다고 보고하지 않는다" {
+    provide { std.sys.MemFs, IncusPath.Fake, IncusEngine.Fake, Incus.Cli } {
+        incus_engine()?
+        incus_put("lost", r#"{"name":"lost","type":"container","project":"work","status":"Error","config":null,"snapshots":null}"#)?
+        assert incus_refusal() == "incus-instance-unreadable"
+        for key in ["snapshots", "backups"] {
+            incus_put("lost", incus_row("lost", "wt-task", 1).replace("\"$key\":null", "\"omitted\":null"))?
+            assert incus_refusal() == "incus-response-invalid"
+        }
+        incus_put("lost", incus_row("lost", "wt-task", 1).replace("\"project\":\"work\"", "\"project\":\"default\""))?
+        assert incus_refusal() == "incus-project-mismatch"
+        incus_put("lost", incus_row("--all", "wt-task", 1))?
+        assert incus_refusal() == "incus-response-invalid"
+        std.sys.Fs.remove_os(std.path.OsPath.from_str("/fake/rows/lost"))?
+        let server = std.sys.Fs.read_text("/fake/server")?
+        for text in [r#"{"auth":"untrusted"}"#, server.replace("work", "default")] {
+            std.sys.write_text("/fake/server", text)?
+            assert incus_refusal() == "incus-server-unverified"
+        }
+    }
+}
+
+test "신원이 모호하거나 보호된 Incus 인스턴스는 사유와 함께 보여 주되 아무것도 삭제하지 않는다" {
+    provide { std.sys.MemFs, IncusPath.Fake, IncusEngine.Fake, Incus.Cli } {
+        incus_engine()?
+        incus_put("a", incus_row("a", "wt-task", 1))?
+        let row = incus_row("b", "wt-task", 2)
+        let cases = [
+            (row.replace(incus_uuid(2), ""), "identity-incomplete"),
+            (row.replace("2026-01-02", "0001-01-01"), "identity-incomplete"),
+            (row.replace(incus_uuid(2), incus_uuid(1)), "identity-duplicated"),
+            (row.replace("\"snapshots\":null", r#""snapshots":[{"name":"s","created_at":"2026-01-03T00:00:00Z","config":{"user.mose.resource-id":"wt-other"}}]"#), "snapshot-owner-mismatch"),
+            (row.replace("\"backups\":null", "\"backups\":[{\"name\":\"nightly\"}]"), "server-backups-present"),
+            (row.replace("\"expanded_config\":{}", "\"expanded_config\":{\"security.protection.delete\":\"True\"}"), "delete-protected"),
+            (row.replace("Stopped", "Frozen"), "state-unsupported"),
+        ]
+        for (text, issue) in cases {
+            incus_put("b", text)?
+            let own = incus_project(incus_inventory()?, "wt-task")
+            assert own.instances.len() == 2 && own.instances[1].issue == issue
+            assert incus_removal(own).starts_with("incus-instance-blocked:")
+        }
+        assert incus_changes() == ""
+    }
+}
+
+test "승인한 Incus 인스턴스만 정상 종료한 뒤 강제 옵션 없이 삭제하고 다른 인스턴스는 보존한다" {
+    provide { std.sys.MemFs, IncusPath.Fake, IncusEngine.Fake, Incus.Cli } {
+        incus_engine()?
+        incus_put("db", incus_row("db", "wt-task", 1))?
+        incus_put("web", incus_row("web", "wt-task", 2).replace("Stopped", "Running"))?
+        incus_put("tmp", incus_row("tmp", "wt-task", 3).replace("Stopped", "Ready").replace("\"config\":{", "\"ephemeral\":true,\"config\":{"))?
+        incus_put("other", incus_row("other", "wt-other", 4))?
+        incus_put("manual", incus_row("manual", "", 5))?
+        let own = incus_project(incus_inventory()?, "wt-task")
+        assert incus_removal(own) == ""
+        assert incus_changes() == "delete --project work -- lab:db\nstop --project work --timeout 60 -- lab:tmp\nstop --project work --timeout 60 -- lab:web\ndelete --project work -- lab:web"
+        assert incus_project(incus_inventory()?, "wt-task").instances.is_empty()
+        assert std.sys.Fs.exists("/fake/rows/other")? && std.sys.Fs.exists("/fake/rows/manual")?
+    }
+}
+
+test "승인 후 전원 상태만 바뀐 Incus 인스턴스는 같은 승인으로 삭제할 수 있다" {
+    provide { std.sys.MemFs, IncusPath.Fake, IncusEngine.Fake, Incus.Cli } {
+        incus_engine()?
+        incus_put("web", incus_row("web", "wt-task", 1))?
+        let own = incus_project(incus_inventory()?, "wt-task")
+        incus_put("web", incus_row("web", "wt-task", 1).replace("Stopped", "Running"))?
+        assert incus_removal(own) == "" && !std.sys.Fs.exists("/fake/rows/web")?
+    }
+}
+
+test "승인 후 Incus 인스턴스나 스냅샷이나 서버가 바뀌면 아무것도 삭제하지 않는다" {
+    provide { std.sys.MemFs, IncusPath.Fake, IncusEngine.Fake, Incus.Cli } {
+        incus_engine()?
+        let row = incus_row("web", "wt-task", 1)
+        incus_put("web", row)?
+        let own = incus_project(incus_inventory()?, "wt-task")
+        for changed in [
+            row.replace(incus_uuid(1), incus_uuid(9)),
+            row.replace("2026-01-02", "2026-02-02"),
+            row.replace("\"snapshots\":null", r#""snapshots":[{"name":"new","created_at":"2026-01-03T00:00:00Z","config":{}}]"#),
+            row.replace("wt-task", "wt-other"),
+        ] {
+            incus_put("web", changed)?
+            assert incus_removal(own) == "incus-inventory-changed"
+        }
+        incus_put("web", row)?
+        incus_put("added", incus_row("added", "wt-task", 2))?
+        assert incus_removal(own) == "incus-inventory-changed"
+        std.sys.Fs.remove_os(std.path.OsPath.from_str("/fake/rows/added"))?
+        incus_server("b")?
+        assert incus_removal(own) == "incus-inventory-changed"
+        assert incus_removal(IncusInventory {}) == "incus-inventory-changed"
+        assert incus_changes() == ""
+    }
+}
+
+test "Incus 정리가 중간에 실패하면 남은 인스턴스를 보존하고 새 계획으로 이어서 정리한다" {
+    provide { std.sys.MemFs, IncusPath.Fake, IncusEngine.Fake, Incus.Cli } {
+        incus_engine()?
+        incus_put("db", incus_row("db", "wt-task", 1))?
+        incus_put("web", incus_row("web", "wt-task", 2).replace("Stopped", "Running"))?
+        let own = incus_project(incus_inventory()?, "wt-task")
+        std.sys.write_text("/fake/fail/stop", "")?
+        assert incus_removal(own) == "incus-stop-failed:web"
+        let rest = incus_project(incus_inventory()?, "wt-task")
+        assert rest.instances.len() == 1 && rest.instances[0].name == "web"
+        std.sys.Fs.remove_os(std.path.OsPath.from_str("/fake/fail/stop"))?
+        std.sys.write_text("/fake/fail/delete", "")?
+        assert incus_removal(rest) == "incus-delete-failed:web"
+        std.sys.Fs.remove_os(std.path.OsPath.from_str("/fake/fail/delete"))?
+        assert incus_removal(rest) == ""
+    }
+}
+
+test "Incus 인스턴스를 종료하는 동안 같은 작업의 목록이 바뀌면 삭제하지 않는다" {
+    provide { std.sys.MemFs, IncusPath.Fake, IncusEngine.Fake, Incus.Cli } {
+        incus_engine()?
+        incus_put("web", incus_row("web", "wt-task", 1).replace("Stopped", "Running"))?
+        let own = incus_project(incus_inventory()?, "wt-task")
+        std.sys.write_text("/fake/late", incus_row("late", "wt-task", 2))?
+        assert incus_removal(own) == "incus-inventory-changed"
+        assert incus_changes() == "stop --project work --timeout 60 -- lab:web"
+        assert std.sys.Fs.exists("/fake/rows/web")? && std.sys.Fs.exists("/fake/rows/late")?
+    }
+}
