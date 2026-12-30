@@ -106,12 +106,12 @@ fn commands() -> Vec<CommandSpec> {
         CommandSpec {
             command: "mose wt create",
             aliases: ["mose worktree create"],
-            description: "Create a task worktree, or re-enter an existing linked one",
+            description: "Create a task worktree, or re-enter one by passing its path",
             usage: "mose wt create [root] [--json]",
             arguments: [ArgumentSpec { name: "root", r#type: "path", required: false, default: ".", description: "Repository root to branch from, or a linked worktree to re-enter" }],
             options: with_common([]),
             examples: ["mose wt create", "mose wt create /path/to/repo --json"],
-            safety: "Writes a branch, worktree and State. May fetch, fast-forward the main checkout, and run Git hooks and package install scripts. Use trusted repositories only. For private resources use the returned resource_id as the Compose project or Incus -c user.mose.resource-id=VALUE.",
+            safety: "In State, use task.md for handoff notes and PR links, runtime.env for local ports and secrets, and data/ for private data copies that block cleanup. Writes a branch, worktree and State. May fetch, fast-forward the main checkout, and run Git hooks and package install scripts. Use trusted repositories only. For private resources use the returned resource_id as the Compose project or Incus -c user.mose.resource-id=VALUE.",
         },
         CommandSpec {
             command: "mose wt inspect",

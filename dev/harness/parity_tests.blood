@@ -1,0 +1,132 @@
+namespace harness
+
+// Compare read-only calls (or re-entry) only. A destructive operation must
+// never be repeated on a live target to compare its output formats.
+struct Pair { text: std.sys.Output, json: std.sys.Output }
+
+fn pair(home: str, exe: str, args: Vec<str>) -> Pair needs { std.sys.Process } fails { std.sys.IoError } {
+    let text = isolated(home, exe, args)?
+    let flags = args.clone()
+    flags.push("--json")
+    Pair { text, json: isolated(home, exe, flags)? }
+}
+
+fn parity_errors(outputs: Pair, facts: Vec<str>, safety: Vec<str>) -> Vec<str> {
+    let errors: Vec<str> = []
+    let text = outputs.text.stdout.clone()
+    let json = outputs.json.stdout.clone()
+    if text.is_empty() || json.is_empty() { errors.push("CLI001: return both text and JSON results") }
+    if outputs.text.status != outputs.json.status { errors.push("CLI003: match exit codes") }
+    let valid = try { let _ = std.json.Value.parse(json)?; true } catch { std.json.Bad { .. } => false }
+    if !valid { errors.push("CLI004: write one JSON document to stdout") }
+    for fact in facts {
+        if !text.contains(fact) || !json.contains(fact) { errors.push("CLI002: include $fact in both formats") }
+    }
+    for fact in safety {
+        if !text.contains(fact) || !json.contains(fact) { errors.push("CLI005: include safety information in both formats ($fact)") }
+    }
+    for output in [text, json, outputs.text.stderr.clone(), outputs.json.stderr.clone()] {
+        if output.contains("fixture-secret-9642") { errors.push("CLI006: omit secret values from both streams") }
+    }
+    errors
+}
+
+fn check_pair(command: str, outputs: Pair, facts: Vec<str>, safety: Vec<str>) needs { std.sys.Stdio } {
+    let errors = parity_errors(outputs, facts, safety)
+    for error in errors { std.sys.Stdio.eprintln("$command $error") }
+    assert errors.is_empty()
+}
+
+test "출력 계약은 표현이 달라도 같은 정보를 허용하고 누락과 진단 오염을 구별한다" {
+    let text = std.sys.Output { status: .Code(0), stdout: "Task: task.md\nBlocker: offline", stderr: "" }
+    let json = std.sys.Output { status: .Code(0), stdout: r#"{"task":"task.md","blockers":["offline"]}"#, stderr: "" }
+    assert parity_errors(Pair { text: text.clone(), json: json.clone() }, ["task.md"], ["offline"]).is_empty()
+    json.stdout = "{}"
+    assert parity_errors(Pair { text: text.clone(), json: json.clone() }, ["task.md"], ["offline"]).len() == 2
+    json.stdout = ""
+    json.status = .Code(1)
+    text.stderr = "fixture-secret-9642"
+    let errors = parity_errors(Pair { text, json }, ["task.md"], ["offline"])
+    for rule in ["CLI001", "CLI002", "CLI003", "CLI004", "CLI005", "CLI006"] {
+        assert std.text.join(errors, "\n").contains(rule)
+    }
+}
+
+test "작업 생성과 재진입은 인계 메모와 데이터의 용도를 두 형식 모두에 안내한다" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move tmp)?
+        let home = tmp.path()
+        local_repository(home)?
+        let exe = build_cli(home)?
+        let first = isolated(home, exe, ["wt", "create", "$home/repo", "--json"])?
+        let task = std.json.decode<Created>(first.stdout)?
+        assert !task.reused && !std.sys.Fs.exists("${task.state}/task.md")?
+        let resumed = pair(home, exe, ["wt", "create", task.worktree.clone()])?
+        check_pair("wt create", resumed, [task.worktree.clone(), task.state.clone(), task.resource_id.clone(), "task.md", "runtime.env", "data", "PR", "docker compose -p ${task.resource_id}", "user.mose.resource-id=${task.resource_id}", "mose wt inspect"], ["shared"])
+        assert resumed.text.stdout.contains("Reused: yes")
+        assert std.json.decode<Created>(resumed.json.stdout)?.reused
+        for result in [first.stdout.clone(), resumed.json.stdout.clone()] {
+            let obj = std.json.Value.parse(result)?
+            let paths = obj.get("paths")?
+            let guidance = obj.get("guidance")?
+            for (key, file, purpose) in [("task", "task.md", "PR"), ("runtime", "runtime.env", "ports"), ("data", "data", "copies")] {
+                assert paths.get(key)?.as_str() == .Some("${task.state}/$file")
+                let use = guidance.get(key)?.as_str() ?? ""
+                assert use.contains(purpose) && resumed.text.stdout.contains(use)
+            }
+        }
+        let help = pair(home, exe, ["wt", "create", "-h"])?
+        check_pair("wt create -h", help, ["task.md", "runtime.env", "data/", "PR"], [])
+    }
+}
+
+test "조회와 정리 계획은 비밀값을 노출하지 않고 동일한 승인 대상과 차단 사유를 보여준다" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move tmp)?
+        let home = tmp.path()
+        local_repository(home)?
+        let exe = build_cli(home)?
+        let first = isolated(home, exe, ["wt", "create", "$home/repo", "--json"])?
+        let task = std.json.decode<Created>(first.stdout)?
+        std.sys.write_text("${task.state}/runtime.env", "TOKEN=fixture-secret-9642")?
+        std.sys.write_text("${task.worktree}/.gitignore", "ignored-547/\n")?
+        assert isolated(home, "git", ["-C", task.worktree.clone(), "add", ".gitignore"])?.status == .Code(0)
+        assert isolated(home, "git", ["-C", task.worktree.clone(), "-c", "user.name=test", "-c", "user.email=test@example.invalid", "commit", "-m", "ignore"])?.status == .Code(0)
+        std.sys.Fs.make_dir_all("${task.worktree}/ignored-547")?
+        std.sys.write_text("${task.worktree}/ignored-547/file", "fixture-secret-9642")?
+        let report = pair(home, exe, ["wt", "list"])?
+        check_pair("wt list", report, ["paired", "not-installed", std.path.file_name(task.worktree) ?? ""], [])
+        let inventory = pair(home, exe, ["wt", "inspect", task.worktree.clone()])?
+        assert report.text.stdout.contains("?") && report.json.stdout.contains("\"containers\":null")
+        check_pair("wt inspect", inventory, [task.resource_id.clone(), "not-installed"], ["obtain approval"])
+        let plan = pair(home, exe, ["wt", "cleanup-plan", task.worktree.clone()])?
+        let token = std.json.decode<Inventory>(plan.json.stdout)?.approval
+        assert !token.is_empty()
+        check_pair("wt cleanup-plan", plan, [task.resource_id.clone(), "runtime.env"], [token.clone(), "ignored-547/", "keep Git branch"])
+        std.sys.write_text("${task.state}/data/keep", "fixture-secret-9642")?
+        let blocked = pair(home, exe, ["wt", "cleanup-plan", task.worktree.clone()])?
+        check_pair("wt cleanup-plan blocked", blocked, [], ["preserve-state:data", "data-not-empty", "ignored-547/"])
+        assert blocked.text.status == .Code(1) && std.json.decode<Inventory>(blocked.json.stdout)?.approval.is_empty()
+        let invalid = pair(home, exe, ["wt", "delete", task.worktree.clone()])?
+        assert invalid.text.status == .Code(2) && invalid.json.status == .Code(2)
+        assert invalid.text.stdout.is_empty() && invalid.json.stdout.is_empty() && invalid.text.stderr == invalid.json.stderr
+    }
+}
+
+test "설치된 버전으로 갱신을 요청하면 두 형식 모두 버전과 변경 없음을 알린다" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move tmp)?
+        let home = tmp.path()
+        let exe = build_cli(home)?
+        let version = pair(home, exe, ["--version"])?
+        let number = std.json.Value.parse(version.json.stdout)?.get("version")?.as_str() ?? ""
+        assert !number.is_empty()
+        check_pair("--version", version, [number.clone()], [])
+        let update = pair(home, exe, ["update", "--version", number.clone()])?
+        check_pair("update", update, [number.clone()], [])
+        assert update.text.stdout.contains("up to date") && std.json.Value.parse(update.json.stdout)?.get("updated")?.as_bool() == .Some(false)
+    }
+}

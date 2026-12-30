@@ -3,6 +3,19 @@ namespace mose
 @derive(std.Json)
 struct Deleted { worktree: str, state: str, removed_containers: Vec<str>, removed_volumes: Vec<str>, kept_volumes: Vec<str>, removed_incus: Vec<IncusInstance> }
 
+fn render_deleted(result: Deleted, json: bool) -> str {
+    if json { return std.json.encode(result) }
+    let text = "Deleted worktree: ${result.worktree}\nDeleted State: ${result.state}"
+    for id in result.removed_containers { text.push("\nRemoved container: $id") }
+    for name in result.removed_volumes { text.push("\nRemoved volume: $name") }
+    for name in result.kept_volumes { text.push("\nKept volume: $name") }
+    for item in result.removed_incus {
+        text.push("\nRemoved Incus ${item.kind}: ${item.name} (uuid=${item.uuid})")
+        for name in item.snapshots { text.push("\nRemoved Incus snapshot: ${item.name}/$name") }
+    }
+    text
+}
+
 fn approval_id(plan: Plan) -> str {
     std.enc.hex_str(std.crypto.sha256(std.json.encode(plan)))
 }
@@ -70,7 +83,11 @@ fn cleanup_plan(home: str, tree: str, keep: Vec<str>) -> Plan needs { std.sys.Fs
         Refused { reason } => plan.blockers.push(reason.clone()),
         std.sys.IoError { .. } => plan.blockers.push("state-unreadable"),
     }
-    if plan.blockers.is_empty() { plan.approval = approval_id(plan) }
+    if plan.blockers.is_empty() {
+        plan.guidance.push("Remove worktree (including ignored paths) and State; keep Git branch.")
+        if !plan.incus.instances.is_empty() { plan.guidance.push("Stop and delete listed Incus instances including snapshots.") }
+        plan.approval = approval_id(plan)
+    }
     plan
 }
 

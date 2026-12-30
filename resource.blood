@@ -47,6 +47,7 @@ fn discover(mut plan: Plan) needs { Docker } {
     plan.docker = "available"
     for kind in ["container", "volume"] {
         let refs = Docker.list_project(kind, plan.resource_id) ?? {
+            if plan.docker != "unavailable" { plan.guidance.push("Start Docker or check context and permissions, then retry.") }
             plan.docker = "unavailable"
             plan.blockers.push("${kind}s-unavailable")
             continue

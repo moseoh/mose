@@ -3,7 +3,47 @@ namespace mose
 struct Refused { reason: str }
 
 @derive(std.Json)
-struct Created { worktree: str, state: str, resource_id: str, reused: bool }
+struct StatePaths { task: str, runtime: str, data: str }
+
+@derive(std.Json)
+struct Guidance {
+    task: str = "Write handoff notes and PR links here. Preserve existing notes on re-entry.",
+    runtime: str = "Local ports and secrets. Never print secret values.",
+    data: str = "Private data copies only. Files here block cleanup.",
+    work: str = "Work in the worktree. Use the resource ID only for private resources; keep shared resources separate.",
+    compose: str, incus: str, inspect: str,
+}
+
+@derive(std.Json)
+struct Created {
+    worktree: str, state: str, resource_id: str, reused: bool,
+    paths: StatePaths, guidance: Guidance,
+}
+
+fn created_result(tree: str, state: str, id: str, reused: bool) -> Created {
+    Created {
+        worktree: tree.clone(), state: state.clone(), resource_id: id.clone(), reused,
+        paths: StatePaths { task: "$state/task.md", runtime: "$state/runtime.env", data: "$state/data" },
+        guidance: Guidance {
+            compose: "docker compose -p $id up -d",
+            incus: "Set -c user.mose.resource-id=$id on private instances only.",
+            inspect: "mose wt inspect $tree",
+        },
+    }
+}
+
+fn render_created(result: Created, json: bool) -> str {
+    if json { return std.json.encode(result) }
+    let reused = if result.reused { "yes" } else { "no" }
+    let text = "Worktree: ${result.worktree}\nState: ${result.state}\nResource ID: ${result.resource_id}\nReused: $reused\n"
+    let guide = result.guidance
+    text.push("\n${guide.work}\n")
+    text.push("- ${result.paths.task}: ${guide.task}\n")
+    text.push("- ${result.paths.runtime}: ${guide.runtime}\n")
+    text.push("- ${result.paths.data}/: ${guide.data}\n")
+    text.push("- Incus: ${guide.incus}\n- Compose: ${guide.compose}\n- Inventory: ${guide.inspect}")
+    text
+}
 
 @derive(std.Json)
 struct Owner { worktree: str, gitDir: str }
@@ -216,5 +256,5 @@ fn create(home: str, start: str) -> Created
         std.sys.IoError { path, kind } => fail Refused { reason: "$path: $kind (worktree: $tree)" },
     }
     if !reused { DependencyInstaller.install(tree) }
-    Created { worktree: tree.clone(), state: state.clone(), resource_id: resource_id(state, name), reused }
+    created_result(tree, state, resource_id(state, name), reused)
 }

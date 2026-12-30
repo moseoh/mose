@@ -15,6 +15,7 @@ struct Plan {
     review: Vec<str> = [],
     blockers: Vec<str> = [],
     approval_required: bool = true,
+    guidance: Vec<str> = ["Read-only inventory. Verify ownership and obtain approval before cleanup."],
     approval: str = "",
     head: str = "",
     common_dir: str = "",
@@ -183,6 +184,7 @@ fn inspect(home: str, path: str) -> Plan needs { std.sys.Fs, Docker, Incus } {
         Refused { reason } => {
             plan.blockers.push(reason.clone())
             let status = if reason == "incus-external-bind-mount" { "blocked" } else { "unavailable" }
+            if status == "unavailable" { plan.guidance.push("Start Incus or check remote, project and permissions, then retry.") }
             IncusInventory { status }
         },
     }
@@ -198,11 +200,9 @@ fn render_plan(plan: Plan, json: bool) -> str {
     if !plan.state.is_empty() { text.push("State: ${plan.state}\n") }
     if !plan.resource_id.is_empty() { text.push("Resource ID: ${plan.resource_id}\n") }
     text.push("Docker: ${plan.docker}\n")
-    if plan.docker == "unavailable" { text.push("Start Docker or check context and permissions, then retry.\n") }
     text.push("Incus: ${plan.incus.status}")
     if !plan.incus.remote.is_empty() { text.push(" (remote=${plan.incus.remote}, project=${plan.incus.project}, server=${plan.incus.server})") }
     text.push("\n")
-    if plan.incus.status == "unavailable" { text.push("Start Incus or check remote, project and permissions, then retry.\n") }
     for item in plan.incus.instances {
         let action = if plan.approval.is_empty() { "Incus" } else { "Stop and delete Incus" }
         text.push("$action ${item.kind}: ${item.name} (uuid=${item.uuid})\n")
@@ -218,16 +218,15 @@ fn render_plan(plan: Plan, json: bool) -> str {
     }
     for item in plan.review { text.push("Review: $item\n") }
     for item in plan.blockers { text.push("Blocker: $item\n") }
+    for path in plan.generated { text.push("Ignored path (deleted with worktree): ${std.json.encode(path)}\n") }
     if !plan.approval.is_empty() {
-        text.push("Remove worktree and State (keep Git branch): ${plan.worktree}, ${plan.state}\n")
-        for path in plan.generated { text.push("Remove ignored path: ${std.json.encode(path)}\n") }
         for file in plan.state_files { text.push("Remove State file: $file\n") }
         for id in plan.remove_containers { text.push("Stop and remove container: $id\n") }
         for name in plan.remove_volumes { text.push("Delete volume and data: $name\n") }
         for name in plan.keep_volumes { text.push("Keep volume: $name\n") }
         text.push("Approval: ${plan.approval}\n")
     }
-    text.push("Read-only inventory. Verify ownership and obtain approval before cleanup.")
+    text.push(std.text.join(plan.guidance, "\n"))
     text
 }
 
@@ -273,8 +272,7 @@ pub fn main() -> u8 fails { std.sys.IoError } {
                 Refused { reason } => { std.sys.Stdio.eprintln(reason); return 1 },
                 std.sys.IoError { path, kind } => { std.sys.Stdio.eprintln("$path: $kind"); return 1 },
             }
-            if json { std.sys.Stdio.write_out("${std.json.encode(result)}\n")? }
-            else { std.sys.Stdio.write_out("Deleted worktree: ${result.worktree}\nDeleted State: ${result.state}\nKept volumes: ${std.text.join(result.kept_volumes, ", ")}\n")? }
+            std.sys.Stdio.write_out("${render_deleted(result, json)}\n")?
             return 0
         }
         if call.command != "mose wt create" { return usage("Not implemented: ${call.command}") }
@@ -282,11 +280,7 @@ pub fn main() -> u8 fails { std.sys.IoError } {
             Refused { reason } => { std.sys.Stdio.eprintln(reason); return 1 },
             std.sys.IoError { path, kind } => { std.sys.Stdio.eprintln("$path: $kind"); return 1 },
         }
-        if json { std.sys.Stdio.write_out("${std.json.encode(result)}\n")? }
-        else {
-            std.sys.Stdio.write_out("Worktree: ${result.worktree}\nState: ${result.state}\nResource ID: ${result.resource_id}\n\n")?
-            std.sys.Stdio.write_out("- Work in Worktree. Scope private resources to Resource ID; keep shared resources separate.\n- State/runtime.env: local ports and secrets\n- State/task.md: task notes and PR link\n- State/data/: private data copies\n- Incus: set -c user.mose.resource-id=${result.resource_id} on private instances only\n- Compose: docker compose -p ${result.resource_id} up -d\n- Inventory: mose wt inspect ${result.worktree}\n")?
-        }
+        std.sys.Stdio.write_out("${render_created(result, json)}\n")?
         0
     }
 }

@@ -102,8 +102,10 @@ test "두 별칭에서 수동 등록 없이 작업 트리와 Compose 리소스�
         for tool in ["docker", "incus"] {
             let path = "$home/bin/$tool"
             std.sys.write_text(path, "unusable")?
-            let denied = isolated(home, exe, ["wt", "cleanup-plan", created.worktree.clone(), "--json"])?
-            assert denied.status == .Code(1) && std.json.decode<Inventory>(denied.stdout)?.approval.is_empty()
+            let denied = pair(home, exe, ["wt", "cleanup-plan", created.worktree.clone()])?
+            let advice = if tool == "docker" { "Start Docker" } else { "Start Incus" }
+            check_pair("wt cleanup-plan ($tool)", denied, ["unavailable"], [advice.clone()])
+            assert denied.json.status == .Code(1) && std.json.decode<Inventory>(denied.json.stdout)?.approval.is_empty()
             std.sys.Fs.remove_os(std.path.OsPath.from_str(path))?
         }
         docker_fixture(home, created.resource_id, created.worktree)?
@@ -122,6 +124,9 @@ test "두 별칭에서 수동 등록 없이 작업 트리와 Compose 리소스�
             assert row.get("containers")?.as_u64() == .Some(1) && row.get("volumes")?.as_u64() == .Some(4)
             let summary = isolated(home, exe, [alias.clone(), "list"])?
             assert summary.status == .Code(0) && summary.stdout.contains("paired")
+            let cells = summary.stdout.split_whitespace()
+            let index = cells.index_of("paired") ?? 0
+            assert index > 0 && cells[index+1] == "1" && cells[index+2] == "4"
             for action in ["create", "inspect", "cleanup-plan"] {
                 let text = isolated(home, exe, [alias.clone(), action.clone(), created.worktree.clone()])?
                 assert text.status == .Code(0) && text.stdout.starts_with("Worktree: ")
@@ -136,7 +141,9 @@ test "두 별칭에서 수동 등록 없이 작업 트리와 Compose 리소스�
                     if action == "cleanup-plan" {
                         assert plan.remove_volumes == [data.clone(), keep.clone()]
                         assert plan.keep_volumes.contains(shared) && plan.keep_volumes.contains("fixed")
-                        assert !plan.approval.is_empty()
+                        assert !plan.approval.is_empty() && text.stdout.contains(plan.approval)
+                        for volume in plan.remove_volumes { assert text.stdout.contains("Delete volume and data: $volume") }
+                        for volume in plan.keep_volumes { assert text.stdout.contains("Keep volume: $volume") }
                     } else { assert plan.approval.is_empty() }
                     assert plan.resource_id == created.resource_id && plan.approval_required && plan.blockers.is_empty()
                 }

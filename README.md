@@ -88,7 +88,9 @@ Creates `work/<timestamp>-<nonce>` and a separate State directory with `.worktre
 
 Pass an existing linked checkout root to resume without fetching, switching branches or reinstalling. For unmanaged linked checkouts the State name includes a path hash; `inspect` and `cleanup-plan` only accept managed paths. If State setup fails after Git creation, retry with the linked checkout path, not the main checkout.
 
-Default output includes usage guidance. `--json` returns `worktree`, `state`, `resource_id` and `reused`. Exit `0` for success, `1` for failure, `2` for usage errors.
+Both formats report paths, re-entry status and guidance. `--json` keeps `worktree`, `state`, `resource_id` and `reused`, and adds `paths` and `guidance`. Use `paths.task` (`task.md`) for handoff notes and PR links, `paths.runtime` (`runtime.env`) for local ports and secrets, and `paths.data` (`data/`) for private data copies. Write notes only when needed and preserve existing notes on re-entry. Nonempty `data/` blocks cleanup. Approved cleanup removes the notes and runtime files, so save anything still needed elsewhere first.
+
+Exit `0` for success, `1` for failure, `2` for usage errors.
 
 ## `wt inspect <absolute-worktree-path> [--json]`
 
