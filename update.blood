@@ -1,6 +1,6 @@
 namespace mose
 
-fn version() -> str { "0.1.0" } // x-release-please-version
+fn version() -> str { "0.2.0" } // x-release-please-version
 
 service Releases {
     fn latest() -> str fails { Refused };
