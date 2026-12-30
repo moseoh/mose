@@ -1,0 +1,84 @@
+namespace harness
+
+@derive(std.Json)
+struct HelpOption { name: str, required: bool, repeatable: bool }
+@derive(std.Json)
+struct HelpPage {
+    command: str, description: str, usage: str, subcommands: Vec<str>,
+    examples: Vec<str>, options: Vec<HelpOption>, requires_approval: bool,
+}
+@derive(std.Json)
+struct Handbook { commands: Vec<HelpPage> }
+
+fn help_output(home: str, exe: str, args: Vec<str>) -> str needs { std.sys.Process } fails { std.sys.IoError } {
+    let out = isolated(home, exe, args)?
+    assert out.status == .Code(0) && out.stderr.is_empty()
+    out.stdout.clone()
+}
+
+test "전체 도움말에서 발견한 명령을 각 단계에서 열면 같은 사용법을 안내하고 외부 도구를 실행하지 않는다" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move tmp)?
+        let home = tmp.path()
+        let exe = build_cli(home)?
+        std.sys.Fs.make_dir_all("$home/bin")?
+        for tool in ["git", "docker", "curl"] {
+            let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str("$home/bin/$tool"), .CreateNew, 448u32)?
+            defer std.sys.Fs.close(move fd)?
+            std.sys.Fs.write_all(fd, r#"#!/bin/sh
+: > "$HOME/invoked"
+exit 1
+"#)?
+        }
+        let text = help_output(home, exe, ["--help-all"])?
+        let json = help_output(home, exe, ["--help-all", "--json"])?
+        let pages = std.json.decode<Handbook>(json)?.commands
+        let names = Set.new<str>()
+        let linked = Set.new<str>()
+        let entries = std.json.Value.parse(json)?.get("commands")?
+        for index in 0..pages.len() {
+            let page = pages[index]
+            assert names.insert(page.command.clone())
+            assert !page.description.is_empty() && !page.examples.is_empty()
+            assert page.usage.starts_with(page.command) && text.contains(page.usage)
+            let words = page.command.split(" ")
+            assert words[0] == "mose"
+            let args: Vec<str> = []
+            for i in 1..words.len() { args.push(words[i].clone()) }
+            let short = args.clone()
+            short.push("-h")
+            let detail = help_output(home, exe, short)?
+            assert detail.contains(page.usage) && detail.contains(page.description)
+            for child in page.subcommands {
+                assert detail.contains(child) && linked.insert("${page.command} $child")
+            }
+            for example in page.examples { assert detail.contains(example) }
+            let approval = false
+            let keep = false
+            for option in page.options {
+                assert detail.contains(option.name)
+                if option.name == "--approve" { approval = option.required && !option.repeatable }
+                if option.name == "--keep-volume" { keep = !option.required && option.repeatable }
+            }
+            assert page.requires_approval == (page.command == "mose wt delete")
+            assert approval == page.requires_approval
+            if page.requires_approval || page.command == "mose wt cleanup-plan" { assert keep }
+            args.push("--help")
+            assert help_output(home, exe, args)? == detail
+            args.push("--json")
+            let single = help_output(home, exe, args)?
+            assert std.json.Value.parse(single)? == entries.at(index)?
+            if page.command.starts_with("mose wt") {
+                args[0] = "worktree"
+                assert help_output(home, exe, args)? == single
+            }
+        }
+        for name in ["mose", "mose wt", "mose update", "mose wt list", "mose wt create", "mose wt inspect", "mose wt cleanup-plan", "mose wt delete"] {
+            assert names.contains(name)
+        }
+        for name in names.items_view() { assert name == "mose" || linked.contains(name) }
+        for name in linked.items_view() { assert names.contains(name) }
+        assert !std.sys.Fs.exists("$home/invoked")?
+    }
+}

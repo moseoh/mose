@@ -56,24 +56,29 @@ esac
     std.sys.Fs.write_all(fd, script.replace("PROJECT", project).replace("WORKTREE", tree))?
 }
 
+fn build_cli(home: str) -> str needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let exe = "$home/mose"
+    let build = std.sys.command("blood")
+    build.cwd = "../.."
+    build.args = ["build", "-o", exe.clone()]
+    let _ = std.sys.Process.run(build)?
+    exe
+}
+
 test "두 별칭에서 수동 등록 없이 작업 트리와 Compose 리소스를 텍스트와 JSON으로 조회한다" {
     provide { std.sys.Host } {
         let tmp = std.r#test.TempDir.new()?
         defer std.r#test.TempDir.close(move tmp)?
         let home = tmp.path()
-        let exe = "$home/mose"
-        let build = std.sys.command("blood")
-        build.cwd = "../.."
-        build.args = ["build", "-o", exe.clone()]
-        let _ = std.sys.Process.run(build)?
+        let exe = build_cli(home)?
         assert isolated(home, "git", ["init", "-b", "main", "repo"])?.status == .Code(0)
         assert isolated(home, "git", ["-C", "repo", "-c", "user.name=test", "-c", "user.email=test@example.invalid", "commit", "--allow-empty", "-m", "init"])?.status == .Code(0)
         let version = isolated(home, exe, ["--version", "--json"])?
         let number = std.json.Value.parse(version.stdout)?.get("version")?.as_str() ?? ""
         assert isolated(home, exe, ["--version"])?.stdout.trim() == "mose $number"
-        assert isolated(home, exe, ["--help"])?.stdout.contains("wt list")
-        let help = isolated(home, exe, ["--help", "--json"])?
-        assert (std.json.Value.parse(help.stdout)?.get("help")?.as_str() ?? "").contains("update")
+        assert help_output(home, exe, ["-v", "--json"])? == version.stdout
+        let misplaced = isolated(home, exe, ["list"])?
+        assert misplaced.status == .Code(2) && misplaced.stdout.is_empty() && misplaced.stderr.contains("mose wt list")
         assert isolated(home, exe, ["update", "--version", "../bad"])?.status == .Code(2)
         let same = isolated(home, exe, ["update", "--version", number.clone(), "--json"])?
         assert same.status == .Code(0) && same.stdout.contains("\"updated\":false")
@@ -123,6 +128,11 @@ test "두 별칭에서 수동 등록 없이 작업 트리와 Compose 리소스�
         let preview = isolated(home, exe, ["wt", "cleanup-plan", tree.clone(), "--keep-volume", keep.clone(), "--json"])?
         let plan = std.json.decode<Inventory>(preview.stdout)?
         assert plan.remove_volumes == [data.clone()] && plan.keep_volumes.contains(keep)
+        let help = help_output(home, exe, [
+            "wt", "delete", tree.clone(), "--keep-volume", keep.clone(), "--approve", plan.approval.clone(), "-h",
+        ])?
+        assert help.contains("cleanup-plan") && help.contains("--approve") && !help.contains(plan.approval)
+        assert !std.sys.Fs.exists("$home/stopped")? && std.sys.Fs.exists(tree)?
         let no_token = isolated(home, exe, ["wt", "delete", tree.clone()])?
         assert no_token.status == .Code(2)
         let wrong = isolated(home, exe, ["wt", "delete", tree.clone(), "--approve", plan.approval.clone()])?

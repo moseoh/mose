@@ -17,6 +17,20 @@ Review [install.sh](install.sh) before executing it. It installs the latest stab
 
 Self-update runs the embedded installer against the running `mose` path, not a remotely fetched shell script. Both paths pin the download to one tag, check the archive against that release's `SHA256SUMS.txt`, run the staged binary's version check and rename it into place. Checksums detect corruption, not a compromised release publisher. The destination directory must be writable. Git and Docker are needed only for commands using them.
 
+## Discover commands
+
+```sh
+mose -h                         # Command groups and examples
+mose wt -h                      # Worktree commands (alias: worktree)
+mose wt delete --help           # Arguments, approval and volume preservation
+mose update -h                  # Check, upgrade or select a version
+mose --help-all                 # Every page in one invocation
+mose wt delete -h --json        # One machine-readable command specification
+mose --help-all --json | jq -r '.commands[].command'
+```
+
+Use `-h` or `--help` at any level. Help is read-only and needs no Git repository, Docker daemon or network connection. Append `--json` last. Help JSON now describes the command, its immediate subcommands, arguments, options, examples and `requires_approval` instead of wrapping a single help string. `wt` and `worktree` return the same canonical path. `mose list` suggests `mose wt list` on stderr and exits with code 2.
+
 ## Releases
 
 Use Conventional Commits on `main`: `fix:` for patch, `feat:` for minor and `feat!:` or a `BREAKING CHANGE:` footer for major. Release Please maintains a release PR with the version, manifest and changelog. Merge that PR to tag and stage a draft. The workflow tests all three native packages before publishing the draft as latest. Retry failed jobs on the same run if the draft is incomplete. Keep Actions PR creation enabled for this repository. Changes to `install.sh` require `make embed`; `make verify` checks the generated copy. Run `sh dev/distribution.sh` after building `./mose` for offline install and update tests.
